@@ -133,7 +133,25 @@ def fetch_inst_day(day: date) -> tuple[date, dict]:
 def load_tw_panel() -> list[dict]:
     if CACHE_FILE.exists():
         print(f"[TW] 使用快取 {CACHE_FILE}")
-        return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        panel = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        missing = [date.fromisoformat(entry["date"]) for entry in panel if not entry["inst"]]
+        if missing:
+            print(f"[TW] 補抓法人資料 {len(missing)} 天（分批慢抓，避免證交所限流）…")
+            by_date = {entry["date"]: entry for entry in panel}
+            for start in range(0, len(missing), 30):
+                for day in missing[start : start + 30]:
+                    _, inst = fetch_inst_day(day)
+                    if inst:
+                        by_date[day.isoformat()]["inst"] = inst
+                    time.sleep(0.35)
+                done = min(start + 30, len(missing))
+                print(f"  法人補抓進度 {done}/{len(missing)}")
+                if done < len(missing):
+                    time.sleep(15)
+            CACHE_FILE.write_text(json.dumps(panel), encoding="utf-8")
+            have = sum(1 for entry in panel if entry["inst"])
+            print(f"[TW] 補抓完成，法人資料共 {have}/{len(panel)} 天")
+        return panel
     end = datetime.now(TW_TZ).date()
     days = []
     cursor = TW_START
@@ -255,7 +273,7 @@ def run_tw() -> None:
                     universe_count[(bar["idx"], h)] += 1
     universe_mean = {k: universe_fwd[k] / universe_count[k] for k in universe_count if universe_count[k]}
 
-    screen_trades, pick_trades = [], []
+    screen_trades, pick_trades, streak_trades = [], [], []
     for code, bars in series.items():
         info = companies.get(code)
         if not info or info["industry"] in EXCLUDED_INDUSTRIES:
@@ -282,6 +300,15 @@ def run_tw() -> None:
                 and 0 < bar["chg"] < 9.5
             ):
                 screen_trades.append({"date": bar["date"], "fwd": fwd, "excess": excess, "net": {h: (fwd[h] - TW_COST) for h in fwd if fwd[h] is not None}})
+            streak = 0
+            for k in range(day_index, max(-1, day_index - 5), -1):
+                inst_k = panel[k]["inst"].get(code)
+                if inst_k and inst_k[2] > 0:
+                    streak += 1
+                else:
+                    break
+            if streak >= 3 and bar["value"] >= 100_000_000 and 0 < bar["chg"] < 9.5:
+                streak_trades.append({"date": bar["date"], "fwd": fwd, "excess": excess, "net": {h: (fwd[h] - TW_COST) for h in fwd if fwd[h] is not None}})
             # Sector inflow + intraday-candidate proxy evaluated at the close.
             delta = sector_share[day_index].get(industry, 0) - sector_share[day_index - 1].get(industry, 0)
             if delta >= 0.2 and sector_change[day_index].get(industry, 0) > 0:
@@ -302,8 +329,9 @@ def run_tw() -> None:
                     pick_trades.append({"date": bar["date"], "fwd": fwd, "excess": excess, "net": {h: (fwd[h] - TW_COST) for h in fwd if fwd[h] is not None}})
 
     summarize("台股法人觀察名單（收盤後：法人買超 + 上漲 + 成交>=1億）", screen_trades)
+    summarize("台股法人連買3日+（連買至少3天 + 上漲 + 成交>=1億）", streak_trades)
     summarize("台股族群候選（收盤近似版：資金移入族群 + 量價條件）", pick_trades)
-    for label, trades in (("台股法人名單", screen_trades), ("台股族群候選", pick_trades)):
+    for label, trades in (("台股法人名單", screen_trades), ("台股法人連買3日+", streak_trades), ("台股族群候選", pick_trades)):
         net_rows = [t for t in trades if t["fwd"].get(20) is not None]
         if net_rows:
             print(f"  [估] {label} 20 日平均報酬扣交易成本約 0.585% 後: {mean([t['net'][20] for t in net_rows]):+.2f}%")
