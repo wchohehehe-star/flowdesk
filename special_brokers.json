@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-22 01:25:58",
+  "generated_at": "2026-12-22 01:31:52",
   "scanned_stocks": 115,
   "pairs": [
     {
@@ -25,6 +25,30 @@
       "quiet_now": 1,
       "other_avg": 39.9,
       "specificity": 40.1
+    },
+    {
+      "code": "6221",
+      "name": "晉泰",
+      "sector": "資訊服務",
+      "broker": "台灣企銀-北高雄",
+      "b": "0031003100310046",
+      "bhid": "1110",
+      "type": "dormant",
+      "big_thresh3": 12,
+      "big_n3": 6,
+      "big_exwin3": 100.0,
+      "big_exwavg3": 1.7,
+      "fast3": 33.3,
+      "cont_given3": 83.3,
+      "cont_rate": 83.3,
+      "weak_big_exwin3": 100.0,
+      "weak_big_n3": 3,
+      "buy_days_5y": 53,
+      "avg_gap": 78.5,
+      "last_buy_date": "2026/12/18",
+      "quiet_now": 0,
+      "other_avg": 60.0,
+      "specificity": 40.0
     },
     {
       "code": "2645",
@@ -97,6 +121,30 @@
       "quiet_now": 104,
       "other_avg": 58.3,
       "specificity": 16.7
+    },
+    {
+      "code": "6416",
+      "name": "瑞祺電通",
+      "sector": "通信網路",
+      "broker": "宏遠證券",
+      "b": "1260",
+      "bhid": "1260",
+      "type": "dormant",
+      "big_thresh3": 10,
+      "big_n3": 4,
+      "big_exwin3": 75.0,
+      "big_exwavg3": 3.75,
+      "fast3": 75.0,
+      "cont_given3": 66.7,
+      "cont_rate": 50.0,
+      "weak_big_exwin3": 100.0,
+      "weak_big_n3": 1,
+      "buy_days_5y": 107,
+      "avg_gap": 35.5,
+      "last_buy_date": "2026/12/17",
+      "quiet_now": 1,
+      "other_avg": 68.8,
+      "specificity": 6.2
     }
   ]
 }

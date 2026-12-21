@@ -171,11 +171,14 @@ function nameCell(name, code, watchKey, brokerInfo) {
   return row;
 }
 
-function renderChartSvg(data) {
-  const pts = data.points || [];
+function renderChartSvg(data, startIdx = 0, endIdx = null) {
+  const allPts = data.points || [];
+  const s = Math.max(0, Math.min(startIdx, Math.max(0, allPts.length - 2)));
+  const e = Math.min(allPts.length, endIdx == null ? allPts.length : Math.max(s + 2, endIdx));
+  const pts = allPts.slice(s, e);
   if (pts.length < 2) return el("p", "muted", "資料不足，無法繪圖。");
-  const W = 700, H = data.has_broker ? 320 : 220;
-  const padL = 52, padR = 16, padT = 16, priceH = 165, gap = 22, barH = 85;
+  const W = 700, H = data.has_broker ? 336 : 220;
+  const padL = 56, padR = 16, padT = 16, priceH = 165, gap = 36, barH = 85;
   const plotW = W - padL - padR;
   const closes = pts.map((p) => p.close);
   const minP = Math.min(...closes), maxP = Math.max(...closes);
@@ -185,7 +188,7 @@ function renderChartSvg(data) {
 
   const lineD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yPrice(p.close).toFixed(1)}`).join(" ");
   const areaD = `${lineD} L${xAt(pts.length - 1).toFixed(1)},${(padT + priceH).toFixed(1)} L${xAt(0).toFixed(1)},${(padT + priceH).toFixed(1)} Z`;
-  const stroke = data.change_pct >= 0 ? "#c0392b" : "#1e8449";
+  const stroke = pts[pts.length - 1].close >= pts[0].close ? "#c0392b" : "#1e8449";
 
   let brokerSvg = "";
   if (data.has_broker) {
@@ -197,7 +200,7 @@ function renderChartSvg(data) {
       const slice = pts.slice(i, i + bucket);
       buckets.push({
         date: slice[slice.length - 1].date,
-        net: slice.reduce((s, p) => s + (p.net || 0), 0),
+        net: slice.reduce((acc, p) => acc + (p.net || 0), 0),
         mid: i + slice.length / 2,
       });
     }
@@ -213,12 +216,12 @@ function renderChartSvg(data) {
     }).join("");
     brokerSvg = `
       <line x1="${padL}" y1="${midY}" x2="${W - padR}" y2="${midY}" stroke="#d9c8b0" stroke-dasharray="3,3" />
-      <text x="${padL}" y="${barTop - 4}" font-size="11" fill="#6b5e4e">${data.broker} ${bucket > 1 ? "每週(5日合計)買賣超" : "每日買賣超"}（紅買／綠賣，最大 ${maxAbs.toLocaleString("zh-Hant")} 張）</text>
+      <text x="${padL}" y="${barTop - 6}" font-size="11" fill="#6b5e4e">${data.broker} ${bucket > 1 ? "每週(5日合計)買賣超" : "每日買賣超"}（紅買／綠賣，最大 ${maxAbs.toLocaleString("zh-Hant")} 張）</text>
       ${bars}`;
   }
 
   const wrap = el("div");
-  wrap.innerHTML = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
+  wrap.innerHTML = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" style="cursor:grab;user-select:none;touch-action:none;">
     <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="#eee4d6" />
     <line x1="${padL}" y1="${padT + priceH}" x2="${W - padR}" y2="${padT + priceH}" stroke="#d9c8b0" />
     <text x="${padL - 6}" y="${padT + 10}" text-anchor="end" font-size="11" fill="#6b5e4e">${maxP.toFixed(1)}</text>
@@ -230,6 +233,92 @@ function renderChartSvg(data) {
     ${brokerSvg}
   </svg>`;
   return wrap;
+}
+
+function mountInteractiveChart(data) {
+  const total = (data.points || []).length;
+  let start = 0, end = total;
+  const minWin = Math.min(30, total);
+  const host = el("div");
+  const bar = el("div", "watch-add");
+  bar.style.marginTop = "0";
+  bar.style.marginBottom = "8px";
+  const plot = el("div");
+
+  const redraw = () => {
+    const slice = data.points.slice(start, end);
+    const closes = slice.map((p) => p.close);
+    $("#chart-stats").replaceChildren(
+      stat("最新收盤", `${data.last_close} 元`),
+      stat("單日漲跌", signed(data.change_pct, 2, "%")),
+      stat(`區間最高(${slice.length}日)`, `${Math.max(...closes)} 元`),
+      stat(`區間最低(${slice.length}日)`, `${Math.min(...closes)} 元`)
+    );
+    plot.replaceChildren(renderChartSvg(data, start, end));
+  };
+
+  const makeBtn = (label, days) => {
+    const b = el("button", "", label);
+    b.type = "button";
+    b.addEventListener("click", () => {
+      end = total;
+      start = days ? Math.max(0, total - days) : 0;
+      redraw();
+    });
+    return b;
+  };
+  bar.append(
+    makeBtn("近3月", 65),
+    makeBtn("近1年", 250),
+    makeBtn("全部(3年)", 0),
+    el("span", "muted", "滾輪縮放・拖曳左右滑動")
+  );
+
+  plot.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const win = end - start;
+    const rect = plot.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / (rect.width || 1)));
+    const factor = e.deltaY < 0 ? 0.78 : 1.28;
+    const nextWin = Math.max(minWin, Math.min(total, Math.round(win * factor)));
+    const anchor = start + win * ratio;
+    start = Math.round(anchor - nextWin * ratio);
+    if (start < 0) start = 0;
+    end = start + nextWin;
+    if (end > total) {
+      end = total;
+      start = Math.max(0, end - nextWin);
+    }
+    redraw();
+  }, { passive: false });
+
+  let dragX = null, dragStart = 0, dragEnd = total;
+  plot.addEventListener("pointerdown", (e) => {
+    dragX = e.clientX;
+    dragStart = start;
+    dragEnd = end;
+    plot.setPointerCapture(e.pointerId);
+  });
+  plot.addEventListener("pointermove", (e) => {
+    if (dragX == null) return;
+    const rect = plot.getBoundingClientRect();
+    const win = dragEnd - dragStart;
+    const shift = Math.round(((dragX - e.clientX) / (rect.width || 1)) * win);
+    let ns = dragStart + shift;
+    let ne = dragEnd + shift;
+    if (ns < 0) { ne -= ns; ns = 0; }
+    if (ne > total) { ns -= (ne - total); ne = total; }
+    start = Math.max(0, ns);
+    end = Math.min(total, ne);
+    redraw();
+  });
+  const endDrag = () => { dragX = null; };
+  plot.addEventListener("pointerup", endDrag);
+  plot.addEventListener("pointercancel", endDrag);
+
+  redraw();
+  host.append(bar, plot);
+  return host;
 }
 
 async function openStockChart(code, brokerInfo) {
@@ -251,13 +340,7 @@ async function openStockChart(code, brokerInfo) {
     if (!resp.ok) throw new Error(data.error || "無法載入圖表");
     $("#chart-title").textContent = `${data.code} ${data.name}`;
     $("#chart-sub").textContent = data.has_broker ? `近約 3 年股價 ＋ ${data.broker} 買賣超對照` : "近約 3 年股價走勢";
-    $("#chart-stats").replaceChildren(
-      stat("最新收盤", `${data.last_close} 元`),
-      stat("單日漲跌", signed(data.change_pct, 2, "%")),
-      stat(`${data.points.length}日最高`, `${data.high} 元`),
-      stat(`${data.points.length}日最低`, `${data.low} 元`)
-    );
-    $("#chart-body").replaceChildren(renderChartSvg(data));
+    $("#chart-body").replaceChildren(mountInteractiveChart(data));
   } catch (err) {
     $("#chart-body").replaceChildren(el("p", "muted", `載入失敗：${err.message}`));
   }

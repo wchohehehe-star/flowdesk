@@ -80,7 +80,7 @@ def _export_special_pairs(prog: dict) -> list[dict]:
                 ev_win is not None
                 and 4 <= ev_n <= 40
                 and b.get("dormant_buy_days", 999) <= 220
-                and b.get("dormant_thresh", 0) >= 25
+                and b.get("dormant_thresh", 0) >= 10
                 and ev_win >= 65.0
                 and (ev_avg or 0) >= 1.5
                 and (cont is not None and cont >= 60.0)
@@ -88,7 +88,7 @@ def _export_special_pairs(prog: dict) -> list[dict]:
                 others = [w for c, w in broker_pool.get(b["name"], []) if c != code]
                 other_avg = round(mean(others), 1) if others else None
                 specificity = round(ev_win - other_avg, 1) if other_avg is not None else None
-                if specificity is not None and specificity < 3.0:
+                if specificity is None or specificity < 5.0:
                     continue
                 pairs.append({
                     "code": code,
