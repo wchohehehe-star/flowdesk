@@ -136,21 +136,23 @@ def load_tw_panel() -> list[dict]:
         panel = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
         missing = [date.fromisoformat(entry["date"]) for entry in panel if not entry["inst"]]
         if missing:
-            print(f"[TW] 補抓法人資料 {len(missing)} 天（分批慢抓，避免證交所限流）…")
+            print(f"[TW] 補抓法人資料 {len(missing)} 天（分批慢抓，避免證交所限流）…", flush=True)
             by_date = {entry["date"]: entry for entry in panel}
-            for start in range(0, len(missing), 30):
-                for day in missing[start : start + 30]:
+            for start in range(0, len(missing), 25):
+                got = 0
+                for day in missing[start : start + 25]:
                     _, inst = fetch_inst_day(day)
                     if inst:
                         by_date[day.isoformat()]["inst"] = inst
-                    time.sleep(0.35)
-                done = min(start + 30, len(missing))
-                print(f"  法人補抓進度 {done}/{len(missing)}")
+                        got += 1
+                    time.sleep(0.75)
+                CACHE_FILE.write_text(json.dumps(panel), encoding="utf-8")
+                done = min(start + 25, len(missing))
+                print(f"  法人補抓進度 {done}/{len(missing)}（本批成功 {got} 天）", flush=True)
                 if done < len(missing):
-                    time.sleep(15)
-            CACHE_FILE.write_text(json.dumps(panel), encoding="utf-8")
+                    time.sleep(10)
             have = sum(1 for entry in panel if entry["inst"])
-            print(f"[TW] 補抓完成，法人資料共 {have}/{len(panel)} 天")
+            print(f"[TW] 補抓完成，法人資料共 {have}/{len(panel)} 天", flush=True)
         return panel
     end = datetime.now(TW_TZ).date()
     days = []
