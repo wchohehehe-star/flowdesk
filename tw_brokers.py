@@ -688,12 +688,12 @@ def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "
 
     def _build() -> dict:
         name, bars = _fetch_price_series(clean)
-        recent = bars[-90:]
+        recent = bars[-750:]
         net_by_date: dict[str, int] = {}
         if b and bhid:
             now = datetime.now(TW_TZ).date()
             end_str = f"{now.year}-{now.month}-{now.day}"
-            start = now - timedelta(days=150)
+            start = now - timedelta(days=1100)
             start_str = f"{start.year}-{start.month}-{start.day}"
             rows = _fetch_broker_history(clean, {"b": b, "bhid": bhid, "name": broker_name}, start_str, end_str)
             net_by_date = {r["date"]: r["net"] for r in rows}

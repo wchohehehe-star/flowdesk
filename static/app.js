@@ -191,18 +191,29 @@ function renderChartSvg(data) {
   if (data.has_broker) {
     const barTop = padT + priceH + gap;
     const midY = barTop + barH / 2;
-    const maxAbs = Math.max(1, ...pts.map((p) => Math.abs(p.net || 0)));
-    const bw = Math.max(2, plotW / pts.length - 1.5);
-    const bars = pts.map((p, i) => {
-      if (!p.net) return "";
-      const h = (Math.abs(p.net) / maxAbs) * (barH / 2 - 4);
-      const y = p.net > 0 ? midY - h : midY;
-      const color = p.net > 0 ? "#c0392b" : "#1e8449";
-      return `<rect x="${(xAt(i) - bw / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, h).toFixed(1)}" fill="${color}" opacity="0.85"><title>${p.date} ${p.net > 0 ? "+" : ""}${p.net}張</title></rect>`;
+    const bucket = pts.length > 260 ? 5 : 1;
+    const buckets = [];
+    for (let i = 0; i < pts.length; i += bucket) {
+      const slice = pts.slice(i, i + bucket);
+      buckets.push({
+        date: slice[slice.length - 1].date,
+        net: slice.reduce((s, p) => s + (p.net || 0), 0),
+        mid: i + slice.length / 2,
+      });
+    }
+    const maxAbs = Math.max(1, ...buckets.map((b) => Math.abs(b.net)));
+    const bw = Math.max(2, (plotW / pts.length) * bucket - 1.5);
+    const bars = buckets.map((bk) => {
+      if (!bk.net) return "";
+      const bx = padL + (bk.mid / (pts.length - 1)) * plotW;
+      const h = (Math.abs(bk.net) / maxAbs) * (barH / 2 - 4);
+      const y = bk.net > 0 ? midY - h : midY;
+      const color = bk.net > 0 ? "#c0392b" : "#1e8449";
+      return `<rect x="${(bx - bw / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, h).toFixed(1)}" fill="${color}" opacity="0.85"><title>${bk.date} ${bk.net > 0 ? "+" : ""}${bk.net}張</title></rect>`;
     }).join("");
     brokerSvg = `
       <line x1="${padL}" y1="${midY}" x2="${W - padR}" y2="${midY}" stroke="#d9c8b0" stroke-dasharray="3,3" />
-      <text x="${padL}" y="${barTop - 4}" font-size="11" fill="#6b5e4e">${data.broker} 每日買賣超（紅買／綠賣，最大 ${maxAbs.toLocaleString("zh-Hant")} 張）</text>
+      <text x="${padL}" y="${barTop - 4}" font-size="11" fill="#6b5e4e">${data.broker} ${bucket > 1 ? "每週(5日合計)買賣超" : "每日買賣超"}（紅買／綠賣，最大 ${maxAbs.toLocaleString("zh-Hant")} 張）</text>
       ${bars}`;
   }
 
@@ -225,7 +236,7 @@ async function openStockChart(code, brokerInfo) {
   const modal = $("#chart-modal");
   modal.hidden = false;
   $("#chart-title").textContent = `${code} 載入中…`;
-  $("#chart-sub").textContent = brokerInfo?.broker ? `同步載入 ${brokerInfo.broker} 近 90 日買賣超…` : "近 90 個交易日股價走勢";
+  $("#chart-sub").textContent = brokerInfo?.broker ? `同步載入 ${brokerInfo.broker} 近 3 年買賣超…` : "近約 3 年股價走勢";
   $("#chart-stats").replaceChildren();
   $("#chart-body").replaceChildren(el("p", "muted", "載入圖表中…"));
   try {
@@ -239,12 +250,12 @@ async function openStockChart(code, brokerInfo) {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || "無法載入圖表");
     $("#chart-title").textContent = `${data.code} ${data.name}`;
-    $("#chart-sub").textContent = data.has_broker ? `近 90 日股價 ＋ ${data.broker} 買賣超對照` : "近 90 個交易日股價走勢";
+    $("#chart-sub").textContent = data.has_broker ? `近約 3 年股價 ＋ ${data.broker} 買賣超對照` : "近約 3 年股價走勢";
     $("#chart-stats").replaceChildren(
       stat("最新收盤", `${data.last_close} 元`),
       stat("單日漲跌", signed(data.change_pct, 2, "%")),
-      stat("90日最高", `${data.high} 元`),
-      stat("90日最低", `${data.low} 元`)
+      stat(`${data.points.length}日最高`, `${data.high} 元`),
+      stat(`${data.points.length}日最低`, `${data.low} 元`)
     );
     $("#chart-body").replaceChildren(renderChartSvg(data));
   } catch (err) {
