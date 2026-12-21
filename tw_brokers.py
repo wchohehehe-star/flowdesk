@@ -129,6 +129,7 @@ def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_dat
     sell_rets = {5: [], 20: []}
     buy_ex = {5: [], 20: []}
     sell_ex = {5: [], 20: []}
+    buy_ex20_pairs: list[tuple[int, float]] = []
     yearly_ex20: dict[str, list[float]] = {}
     recent_5d = 0
     recent_20d = 0
@@ -165,6 +166,7 @@ def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_dat
                 if ex is not None:
                     buy_ex[h].append(ex)
                     if h == 20:
+                        buy_ex20_pairs.append((net, ex))
                         yearly_ex20.setdefault(dt[:4], []).append(ex)
             else:
                 sell_rets[h].append(ret)
@@ -185,6 +187,23 @@ def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_dat
         }
         for year, vals in sorted(yearly_ex20.items())
     ]
+
+    big_thresh = None
+    big_n20 = 0
+    big_exwin20 = None
+    big_exwavg20 = None
+    if len(buy_ex20_pairs) >= 12:
+        nets_sorted = sorted(n for n, _ in buy_ex20_pairs)
+        p75 = nets_sorted[int(len(nets_sorted) * 0.75)]
+        big_pairs = [(n, e) for n, e in buy_ex20_pairs if n >= p75]
+        if big_pairs:
+            big_thresh = int(p75)
+            big_n20 = len(big_pairs)
+            big_exwin20 = win_rate([e for _, e in big_pairs], True)
+            total_w = sum(n for n, _ in big_pairs)
+            if total_w > 0:
+                big_exwavg20 = round(sum(n * e for n, e in big_pairs) / total_w, 2)
+
     return {
         "name": broker["name"],
         "days": len(history),
@@ -200,6 +219,10 @@ def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_dat
         "buy_exavg5": round(mean(buy_ex[5]), 2) if buy_ex[5] else None,
         "buy_exwin20": win_rate(buy_ex[20], True),
         "buy_exavg20": round(mean(buy_ex[20]), 2) if buy_ex[20] else None,
+        "big_thresh": big_thresh,
+        "big_n20": big_n20,
+        "big_exwin20": big_exwin20,
+        "big_exwavg20": big_exwavg20,
         "sell_n5": len(sell_rets[5]),
         "sell_win5": win_rate(sell_rets[5], False),
         "sell_exwin5": win_rate(sell_ex[5], False),
@@ -242,7 +265,11 @@ def build_broker_report(code: str, broker_limit: int = 12) -> dict:
 
     results = [_eval_broker(b, h, bars, idx_by_date, bench_bars, bench_idx) for b, h in zip(picked, histories) if h]
     results.sort(
-        key=lambda r: (r["buy_n20"] >= 20, r.get("buy_exwin20") or 0, r.get("buy_exavg20") or -99),
+        key=lambda r: (
+            r["buy_n20"] >= 20,
+            r.get("big_exwin20") if r.get("big_exwin20") is not None else (r.get("buy_exwin20") or 0),
+            r.get("big_exwavg20") if r.get("big_exwavg20") is not None else (r.get("buy_exavg20") or -99),
+        ),
         reverse=True,
     )
 
@@ -259,40 +286,18 @@ def build_broker_report(code: str, broker_limit: int = 12) -> dict:
 
 def get_broker_report(code: str) -> dict:
     clean = code.strip().upper()
-    return CACHE.get(f"tw:brokers:{clean}:v5y", 1800, lambda: build_broker_report(clean))
+    return CACHE.get(f"tw:brokers:{clean}:v5y2", 1800, lambda: build_broker_report(clean))
 
 
-def _scan_one_stock(stock: dict) -> list[dict]:
+def _fetch_one_report(stock: dict) -> tuple[dict, dict | None]:
     try:
-        rep = CACHE.get(f"tw:brokers:{stock['code']}:v5y", 1800, lambda: build_broker_report(stock["code"], broker_limit=8))
+        rep = CACHE.get(f"tw:brokers:{stock['code']}:v5y2", 1800, lambda: build_broker_report(stock["code"], broker_limit=8))
+        return stock, rep
     except Exception:
-        return []
-    hits = []
-    for b in rep["brokers"]:
-        exwin = b.get("buy_exwin20")
-        exavg = b.get("buy_exavg20")
-        if exwin is not None and b.get("buy_n20", 0) >= 30 and exwin >= 55.0 and (exavg or 0) > 0 and b.get("recent_5d", 0) > 0:
-            hits.append({
-                "code": stock["code"],
-                "name": stock["name"],
-                "sector": stock["sector"],
-                "price": stock["price"],
-                "change_pct": stock["change_pct"],
-                "broker": b["name"],
-                "recent_5d": b["recent_5d"],
-                "recent_20d": b["recent_20d"],
-                "buy_n20": b["buy_n20"],
-                "buy_win20": b["buy_win20"],
-                "buy_avg20": b["buy_avg20"],
-                "buy_exwin20": exwin,
-                "buy_exavg20": exavg,
-                "buy_exwin5": b.get("buy_exwin5"),
-            })
-    hits.sort(key=lambda x: (x["buy_exwin20"], x["buy_exavg20"] or 0), reverse=True)
-    return hits[:2]
+        return stock, None
 
 
-def build_broker_scan(limit: int = 10) -> dict:
+def build_broker_scan(limit: int = 8) -> dict:
     from tw_sectors import get_tw_sectors
 
     tw = get_tw_sectors()
@@ -313,11 +318,79 @@ def build_broker_scan(limit: int = 10) -> dict:
     pool_stocks.sort(key=lambda x: x["value"], reverse=True)
     targets = pool_stocks[:limit]
 
-    picks = []
     with ThreadPoolExecutor(max_workers=4) as ex:
-        for res in ex.map(_scan_one_stock, targets):
-            picks.extend(res)
-    picks.sort(key=lambda x: (x["buy_exwin20"], x["buy_exavg20"] or 0), reverse=True)
+        reports = list(ex.map(_fetch_one_report, targets))
+
+    # Build cross-stock baseline per broker to measure stock-specific edge
+    broker_pool: dict[str, list[tuple[str, float]]] = {}
+    for stock, rep in reports:
+        if not rep:
+            continue
+        for b in rep["brokers"]:
+            score = b.get("big_exwin20") if b.get("big_exwin20") is not None else b.get("buy_exwin20")
+            if score is not None and b.get("buy_n20", 0) >= 20:
+                broker_pool.setdefault(b["name"], []).append((stock["code"], score))
+
+    picks = []
+    for stock, rep in reports:
+        if not rep:
+            continue
+        hits = []
+        for b in rep["brokers"]:
+            big_win = b.get("big_exwin20")
+            big_avg = b.get("big_exwavg20")
+            exwin = b.get("buy_exwin20")
+            exavg = b.get("buy_exavg20")
+            score_win = big_win if big_win is not None else exwin
+            score_avg = big_avg if big_avg is not None else exavg
+            if (
+                score_win is not None
+                and b.get("buy_n20", 0) >= 30
+                and score_win >= 55.0
+                and (score_avg or 0) > 0
+                and b.get("recent_5d", 0) > 0
+            ):
+                others = [w for c, w in broker_pool.get(b["name"], []) if c != stock["code"]]
+                other_avg = round(mean(others), 1) if others else None
+                specificity = round(score_win - other_avg, 1) if other_avg is not None else None
+                hits.append({
+                    "code": stock["code"],
+                    "name": stock["name"],
+                    "sector": stock["sector"],
+                    "price": stock["price"],
+                    "change_pct": stock["change_pct"],
+                    "broker": b["name"],
+                    "recent_5d": b["recent_5d"],
+                    "recent_20d": b["recent_20d"],
+                    "buy_n20": b["buy_n20"],
+                    "buy_win20": b["buy_win20"],
+                    "buy_exwin20": exwin,
+                    "buy_exavg20": exavg,
+                    "big_thresh": b.get("big_thresh"),
+                    "big_n20": b.get("big_n20"),
+                    "big_exwin20": big_win,
+                    "big_exwavg20": big_avg,
+                    "other_avg": other_avg,
+                    "specificity": specificity,
+                })
+        hits.sort(
+            key=lambda x: (
+                (x["specificity"] or 0) > 0,
+                x["big_exwin20"] if x["big_exwin20"] is not None else (x["buy_exwin20"] or 0),
+                x["big_exwavg20"] if x["big_exwavg20"] is not None else (x["buy_exavg20"] or 0),
+            ),
+            reverse=True,
+        )
+        picks.extend(hits[:2])
+
+    picks.sort(
+        key=lambda x: (
+            x["specificity"] if x["specificity"] is not None else 0,
+            x["big_exwin20"] if x["big_exwin20"] is not None else (x["buy_exwin20"] or 0),
+            x["big_exwavg20"] if x["big_exwavg20"] is not None else (x["buy_exavg20"] or 0),
+        ),
+        reverse=True,
+    )
     return {
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "scanned": len(targets),
@@ -326,7 +399,7 @@ def build_broker_scan(limit: int = 10) -> dict:
 
 
 def get_broker_scan() -> dict:
-    return CACHE.get("tw:brokers:scan:v5y", 900, lambda: build_broker_scan(limit=8))
+    return CACHE.get("tw:brokers:scan:v5y2", 900, lambda: build_broker_scan(limit=8))
 
 
 def start_broker_warmer() -> None:
@@ -335,7 +408,7 @@ def start_broker_warmer() -> None:
     def _loop() -> None:
         while True:
             try:
-                CACHE.get("tw:brokers:scan:v5y", 0, lambda: build_broker_scan(limit=8))
+                CACHE.get("tw:brokers:scan:v5y2", 0, lambda: build_broker_scan(limit=8))
             except Exception:
                 pass
             time.sleep(720)
