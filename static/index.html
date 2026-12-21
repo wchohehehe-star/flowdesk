@@ -28,6 +28,7 @@
     <button type="button" class="tab active" data-view="tw">台股族群</button>
     <button type="button" class="tab" data-view="us">美股族群</button>
     <button type="button" class="tab" data-view="screen">台股法人名單</button>
+    <button type="button" class="tab" data-view="brokers">分點勝率</button>
     <button type="button" class="tab" data-view="watch">★ 自選股</button>
   </nav>
 
@@ -76,6 +77,23 @@
         <button type="button" class="chip" data-list="caution">法人買超但股價下跌</button>
       </div>
       <div class="table-wrap" id="screen-table"></div>
+    </section>
+
+    <section id="view-brokers" class="view" hidden>
+      <div class="watch-add">
+        <button id="broker-scan-btn" type="button">自動掃描：高勝率分點正在買的股票</button>
+        <input id="broker-input" type="text" value="2330" placeholder="或輸入單一股票代號（例：2330）" autocomplete="off">
+        <button id="broker-btn" type="button">查單檔</button>
+      </div>
+      <div class="subtabs" id="broker-presets">
+        <button type="button" class="chip" data-code="2330">2330 台積電</button>
+        <button type="button" class="chip" data-code="2317">2317 鴻海</button>
+        <button type="button" class="chip" data-code="2454">2454 聯發科</button>
+        <button type="button" class="chip" data-code="2382">2382 廣達</button>
+      </div>
+      <p class="explain">自動掃描會從今日成交前 15 大熱門股裡，挑出近半年「20日買超勝率 ≥ 60%（至少 5 次）且近 5 日仍在淨買超」的主力分點，直接列出股票給你。</p>
+      <div class="stats" id="broker-stats"></div>
+      <div id="broker-table"></div>
     </section>
 
     <section id="view-watch" class="view" hidden>

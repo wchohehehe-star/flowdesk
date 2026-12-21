@@ -13,6 +13,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from tw_brokers import get_broker_report, get_broker_scan
 from tw_screen import get_report
 from tw_sectors import get_tw_sectors
 from us_sectors import get_us_sectors
@@ -174,6 +175,22 @@ class Handler(BaseHTTPRequestHandler):
             error = (query.get("error") or [""])[0] == "1"
             next_url = safe_next((query.get("next") or ["/"])[0])
             self.send_body(200, login_page(error, next_url), "text/html; charset=utf-8")
+            return
+        if path == "/api/tw/brokers/scan":
+            try:
+                self.send_json(200, get_broker_scan())
+            except Exception as exc:
+                self.send_json(502, {"error": str(exc)})
+            return
+        if path == "/api/tw/brokers":
+            query = urllib.parse.parse_qs(parsed.query)
+            code = (query.get("code") or ["2330"])[0]
+            try:
+                self.send_json(200, get_broker_report(code))
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self.send_json(502, {"error": str(exc)})
             return
         builder = ROUTES.get(path)
         if builder:

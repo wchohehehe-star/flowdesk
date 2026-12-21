@@ -472,6 +472,97 @@ function renderScreen() {
   );
 }
 
+/* Broker win-rate */
+
+async function loadBrokerScan() {
+  const btn = $("#broker-scan-btn");
+  btn.disabled = true;
+  $("#headline").textContent = "正在自動掃描今日前 15 大熱門股的主力分點勝率（約 15～30 秒）…";
+  $("#status").textContent = "掃描中，請稍候。";
+  try {
+    const resp = await fetch("/api/tw/brokers/scan", { cache: "no-store" });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || "掃描失敗");
+    state.data.brokersScan = data;
+    renderBrokerScan(data);
+    $("#status").textContent = `掃描完成：${data.generated_at}`;
+  } catch (err) {
+    $("#status").textContent = `掃描失敗：${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderBrokerScan(data) {
+  $("#headline").textContent = `已掃描今日成交前 ${data.scanned} 大熱門股，找出 ${data.picks.length} 筆「高勝率分點近 5 日仍在買」的股票。`;
+  $("#broker-stats").replaceChildren(
+    stat("掃描檔數", `${data.scanned} 檔`),
+    stat("符合筆數", `${data.picks.length} 筆`),
+    stat("篩選門檻", "20日勝率 ≥ 60%"),
+    stat("近期動向", "近 5 日淨買超")
+  );
+  $("#broker-table").replaceChildren(
+    table(
+      [
+        { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.sector}`, r.code) },
+        { label: "高勝率分點", render: (r) => r.broker },
+        { label: "股價", num: true, render: (r) => r.price.toLocaleString("zh-Hant") },
+        { label: "漲跌", num: true, tone: (r) => r.change_pct, render: (r) => signed(r.change_pct, 2, "%") },
+        { label: "近5日買超", num: true, tone: (r) => r.recent_5d, render: (r) => `${r.recent_5d > 0 ? "+" : ""}${r.recent_5d.toLocaleString("zh-Hant")} 張` },
+        { label: "20日勝率", num: true, tone: (r) => (r.buy_win20 || 50) - 50, render: (r) => `${r.buy_win20}% (${r.buy_n20}次)` },
+        { label: "20日平均", num: true, tone: (r) => r.buy_avg20 || 0, render: (r) => signed(r.buy_avg20, 2, "%") },
+        { label: "5日勝率", num: true, tone: (r) => (r.buy_win5 || 50) - 50, render: (r) => (r.buy_win5 == null ? "—" : `${r.buy_win5}%`) },
+      ],
+      data.picks
+    )
+  );
+}
+
+async function loadBrokerSingle(code) {
+  const clean = (code || $("#broker-input").value || "2330").trim().toUpperCase();
+  $("#broker-input").value = clean;
+  $("#broker-btn").disabled = true;
+  $("#headline").textContent = `正在查詢 ${clean} 近半年主力分點勝率…`;
+  $("#status").textContent = "查詢中，約 5 秒。";
+  try {
+    const resp = await fetch(`/api/tw/brokers?code=${encodeURIComponent(clean)}`, { cache: "no-store" });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || "查詢失敗");
+    state.data.brokersSingle = data;
+    renderBrokerSingle(data);
+    $("#status").textContent = `查詢完成：${data.generated_at}`;
+  } catch (err) {
+    $("#status").textContent = `查詢失敗：${err.message}`;
+  } finally {
+    $("#broker-btn").disabled = false;
+  }
+}
+
+function renderBrokerSingle(data) {
+  $("#headline").textContent = `${data.code} ${data.name} 近半年主力分點勝率排行（${data.period}）。`;
+  $("#broker-stats").replaceChildren(
+    stat("股票", `${data.code} ${data.name}`),
+    stat("最新收盤", `${data.last_close} 元`),
+    stat("資料日", data.last_date),
+    stat("分析分點", `${data.brokers.length} 家`)
+  );
+  $("#broker-table").replaceChildren(
+    table(
+      [
+        { label: "主力分點", render: (r) => r.name },
+        { label: "近5日淨買", num: true, tone: (r) => r.recent_5d, render: (r) => `${r.recent_5d > 0 ? "+" : ""}${r.recent_5d.toLocaleString("zh-Hant")} 張` },
+        { label: "近20日淨買", num: true, tone: (r) => r.recent_20d, render: (r) => `${r.recent_20d > 0 ? "+" : ""}${r.recent_20d.toLocaleString("zh-Hant")} 張` },
+        { label: "5日買超勝率", num: true, tone: (r) => (r.buy_win5 || 50) - 50, render: (r) => (r.buy_win5 == null ? "—" : `${r.buy_win5}% (${r.buy_n5})`) },
+        { label: "5日平均", num: true, tone: (r) => r.buy_avg5 || 0, render: (r) => signed(r.buy_avg5, 2, "%") },
+        { label: "20日買超勝率", num: true, tone: (r) => (r.buy_win20 || 50) - 50, render: (r) => (r.buy_win20 == null ? "—" : `${r.buy_win20}% (${r.buy_n20})`) },
+        { label: "20日平均", num: true, tone: (r) => r.buy_avg20 || 0, render: (r) => signed(r.buy_avg20, 2, "%") },
+        { label: "5日賣對率", num: true, render: (r) => (r.sell_win5 == null ? "—" : `${r.sell_win5}% (${r.sell_n5})`) },
+      ],
+      data.brokers
+    )
+  );
+}
+
 /* Watchlist */
 
 function findWatchedStock(code) {
@@ -575,7 +666,14 @@ async function load(view, quiet = false) {
 function show(view) {
   state.view = view;
   for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.view === view);
-  for (const name of ["tw", "us", "screen", "watch"]) $(`#view-${name}`).hidden = name !== view;
+  for (const name of ["tw", "us", "screen", "brokers", "watch"]) $(`#view-${name}`).hidden = name !== view;
+  if (view === "brokers") {
+    if (state.data.brokersScan) renderBrokerScan(state.data.brokersScan);
+    else if (state.data.brokersSingle) renderBrokerSingle(state.data.brokersSingle);
+    else loadBrokerScan();
+    renderLive();
+    return;
+  }
   if (view === "watch") {
     renderWatch();
     if (!state.data.tw) load("tw", true).then(() => state.view === "watch" && renderWatch());
@@ -607,6 +705,14 @@ $("#watch-add-btn").addEventListener("click", addWatchFromInput);
 $("#watch-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter") addWatchFromInput();
 });
+$("#broker-scan-btn").addEventListener("click", loadBrokerScan);
+$("#broker-btn").addEventListener("click", () => loadBrokerSingle());
+$("#broker-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") loadBrokerSingle();
+});
+for (const chip of document.querySelectorAll("#broker-presets .chip")) {
+  chip.addEventListener("click", () => loadBrokerSingle(chip.dataset.code));
+}
 
 for (const tab of document.querySelectorAll(".tab")) {
   tab.addEventListener("click", () => show(tab.dataset.view));
