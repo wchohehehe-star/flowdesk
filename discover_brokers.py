@@ -22,7 +22,7 @@ from tw_brokers import build_broker_report
 from tw_sectors import get_tw_sectors
 
 ROOT = Path(__file__).resolve().parent
-PROGRESS_FILE = ROOT / ".cache" / "broker_discovery_progress.json"
+PROGRESS_FILE = ROOT / ".cache" / "broker_discovery_progress_v2.json"
 OUTPUT_FILE = ROOT / "special_brokers.json"
 
 
@@ -65,27 +65,29 @@ def _export_special_pairs(prog: dict) -> list[dict]:
     broker_pool: dict[str, list[tuple[str, float]]] = {}
     for code, entry in scanned.items():
         for b in entry.get("brokers", []):
-            score = b.get("big_exwin3")
-            if score is not None and b.get("big_n3", 0) >= 20:
+            score = b.get("dormant_exwin3")
+            if score is not None and b.get("dormant_event_n", 0) >= 3:
                 broker_pool.setdefault(b["name"], []).append((code, score))
 
     pairs = []
     for code, entry in scanned.items():
         for b in entry.get("brokers", []):
-            big_win = b.get("big_exwin3")
-            big_avg = b.get("big_exwavg3")
-            cont = b.get("cont_given3")
+            ev_win = b.get("dormant_exwin3")
+            ev_avg = b.get("dormant_exwavg3")
+            cont = b.get("dormant_cont_given3")
+            ev_n = b.get("dormant_event_n", 0)
             if (
-                big_win is not None
-                and b.get("big_n3", 0) >= 35
-                and big_win >= 53.0
-                and (big_avg or 0) > 0.3
+                ev_win is not None
+                and 4 <= ev_n <= 40
+                and b.get("dormant_buy_days", 999) <= 220
+                and ev_win >= 60.0
+                and (ev_avg or 0) > 0
                 and (cont is not None and cont >= 55.0)
             ):
                 others = [w for c, w in broker_pool.get(b["name"], []) if c != code]
                 other_avg = round(mean(others), 1) if others else None
-                specificity = round(big_win - other_avg, 1) if other_avg is not None else None
-                if specificity is not None and specificity < 2.0:
+                specificity = round(ev_win - other_avg, 1) if other_avg is not None else None
+                if specificity is not None and specificity < 3.0:
                     continue
                 pairs.append({
                     "code": code,
@@ -94,15 +96,20 @@ def _export_special_pairs(prog: dict) -> list[dict]:
                     "broker": b["name"],
                     "b": b.get("b", ""),
                     "bhid": b.get("bhid", ""),
-                    "big_thresh3": b.get("big_thresh3"),
-                    "big_n3": b.get("big_n3"),
-                    "big_exwin3": big_win,
-                    "big_exwavg3": big_avg,
-                    "fast3": b.get("fast3"),
+                    "type": "dormant",
+                    "big_thresh3": b.get("dormant_thresh"),
+                    "big_n3": ev_n,
+                    "big_exwin3": ev_win,
+                    "big_exwavg3": ev_avg,
+                    "fast3": b.get("dormant_fast3"),
                     "cont_given3": cont,
-                    "cont_rate": b.get("cont_rate"),
-                    "weak_big_exwin3": b.get("weak_big_exwin3"),
-                    "weak_big_n3": b.get("weak_big_n3"),
+                    "cont_rate": b.get("dormant_cont_rate"),
+                    "weak_big_exwin3": b.get("dormant_weak_exwin3"),
+                    "weak_big_n3": b.get("dormant_weak_n"),
+                    "buy_days_5y": b.get("dormant_buy_days"),
+                    "avg_gap": b.get("dormant_avg_gap"),
+                    "last_buy_date": b.get("dormant_last_date"),
+                    "quiet_now": b.get("dormant_quiet_now"),
                     "other_avg": other_avg,
                     "specificity": specificity,
                 })
@@ -126,7 +133,7 @@ def _export_special_pairs(prog: dict) -> list[dict]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Discover stock-specific high-win-rate broker pairs in batches.")
-    parser.add_argument("--batch", type=int, default=25, help="How many new stocks to scan in this run.")
+    parser.add_argument("--batch", type=int, default=15, help="How many new stocks to scan in this run.")
     parser.add_argument("--min-val", type=float, default=50_000_000, help="Min daily trade value (TWD).")
     parser.add_argument("--max-val", type=float, default=2_000_000_000, help="Max daily trade value (TWD).")
     parser.add_argument("--sleep", type=float, default=1.0, help="Pause seconds between stocks.")
@@ -142,7 +149,7 @@ def main() -> None:
         code = stock["code"]
         t0 = time.time()
         try:
-            rep = build_broker_report(code, broker_limit=8)
+            rep = build_broker_report(code, broker_limit=20, top_days=365)
             prog["scanned"][code] = {
                 "name": stock["name"],
                 "sector": stock["sector"],

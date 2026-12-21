@@ -307,7 +307,77 @@ def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_dat
     }
 
 
-def build_broker_report(code: str, broker_limit: int = 12) -> dict:
+def _eval_dormant(broker: dict, history: list[dict], bars: list[dict], idx_by_date: dict[str, int],
+                  bench_bars: list[dict], bench_idx: dict[str, int]) -> dict:
+    """Dormant-branch events: a big buy after >=15 trading days with no buying.
+
+    Frequent in/out branches (buying most days) produce few such events and are
+    filtered out downstream; quiet branches that rarely strike are what we want.
+    """
+    rows = sorted(history, key=lambda r: r["date"])
+    buy_days = sum(1 for r in rows if r["net"] > 0)
+    pos_nets = sorted(r["net"] for r in rows if r["net"] > 0)
+    thresh = None
+    if len(pos_nets) >= 4:
+        thresh = int(max(10, pos_nets[int(len(pos_nets) * 0.75)]))
+
+    def _wr(vals: list[float]):
+        return round(sum(1 for v in vals if v > 0) / len(vals) * 100, 1) if vals else None
+
+    def _fwd_ex(idx: int, bidx, h: int):
+        if idx + h >= len(bars):
+            return None
+        entry = bars[idx + 1]["open"]
+        if entry <= 0:
+            return None
+        ret = (bars[idx + h]["close"] / entry - 1) * 100
+        if bidx is None or bidx + h >= len(bench_bars):
+            return None
+        b_entry = bench_bars[bidx + 1]["open"]
+        if b_entry <= 0:
+            return None
+        return ret - (bench_bars[bidx + h]["close"] / b_entry - 1) * 100
+
+    events: list[tuple[int, float, float | None, bool, int]] = []
+    last_buy_idx = None
+    for r in rows:
+        idx = idx_by_date.get(r["date"])
+        if idx is None:
+            continue
+        if r["net"] > 0:
+            gap = idx if last_buy_idx is None else idx - last_buy_idx - 1
+            if thresh is not None and r["net"] >= thresh and gap >= 15:
+                ex3 = _fwd_ex(idx, bench_idx.get(r["date"]), 3)
+                if ex3 is not None:
+                    ex20 = _fwd_ex(idx, bench_idx.get(r["date"]), 20)
+                    prev_close = bars[idx - 1]["close"] if idx > 0 else None
+                    day_down = prev_close is not None and bars[idx]["close"] <= prev_close
+                    events.append((r["net"], ex3, ex20, day_down, gap))
+            last_buy_idx = idx
+
+    ex3s = [e for _, e, _, _, _ in events]
+    cont_given = [e20 for _, e3, e20, _, _ in events if e3 > 0 and e20 is not None]
+    both = [e for e in events if e[2] is not None]
+    weak = [e for e in events if e[3]]
+    total_w = sum(n for n, _, _, _, _ in events)
+    return {
+        "dormant_buy_days": buy_days,
+        "dormant_thresh": thresh,
+        "dormant_event_n": len(events),
+        "dormant_exwin3": _wr(ex3s),
+        "dormant_exwavg3": round(sum(n * e for n, e, _, _, _ in events) / total_w, 2) if total_w else None,
+        "dormant_fast3": round(sum(1 for e in ex3s if e >= 2.0) / len(ex3s) * 100, 1) if ex3s else None,
+        "dormant_cont_given3": round(sum(1 for e20 in cont_given if e20 > 0) / len(cont_given) * 100, 1) if cont_given else None,
+        "dormant_cont_rate": round(sum(1 for _, e3, e20, _, _ in both if e3 > 0 and e20 > 0) / len(both) * 100, 1) if both else None,
+        "dormant_avg_gap": round(mean([g for _, _, _, _, g in events]), 1) if events else None,
+        "dormant_weak_n": len(weak),
+        "dormant_weak_exwin3": _wr([e for _, e, _, _, _ in weak]),
+        "dormant_last_date": bars[last_buy_idx]["date"] if last_buy_idx is not None else "",
+        "dormant_quiet_now": (len(bars) - 1 - last_buy_idx) if last_buy_idx is not None else len(bars),
+    }
+
+
+def build_broker_report(code: str, broker_limit: int = 12, top_days: int = 30) -> dict:
     code = code.strip().upper()
     if not CODE_RE.match(code):
         raise ValueError("請輸入正確的台股代號（例如 2330）")
@@ -318,7 +388,7 @@ def build_broker_report(code: str, broker_limit: int = 12) -> dict:
 
     now = datetime.now(TW_TZ).date()
     end_str = f"{now.year}-{now.month}-{now.day}"
-    top_start = now - timedelta(days=30)
+    top_start = now - timedelta(days=top_days)
     top_start_str = f"{top_start.year}-{top_start.month}-{top_start.day}"
     hist_start = now - timedelta(days=1825)
     hist_start_str = f"{hist_start.year}-{hist_start.month}-{hist_start.day}"
@@ -340,7 +410,13 @@ def build_broker_report(code: str, broker_limit: int = 12) -> dict:
     with ThreadPoolExecutor(max_workers=6) as pool:
         histories = list(pool.map(_history, picked))
 
-    results = [_eval_broker(b, h, bars, idx_by_date, bench_bars, bench_idx) for b, h in zip(picked, histories) if h]
+    results = []
+    for b, h in zip(picked, histories):
+        if not h:
+            continue
+        ev = _eval_broker(b, h, bars, idx_by_date, bench_bars, bench_idx)
+        ev.update(_eval_dormant(b, h, bars, idx_by_date, bench_bars, bench_idx))
+        results.append(ev)
     results.sort(
         key=lambda r: (
             r["buy_n20"] >= 20,
@@ -531,7 +607,14 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str) -> dict:
     recent_3d = sum(r["net"] for r in rows[:3])
     recent_5d = sum(r["net"] for r in rows[:5])
     thresh = pair.get("big_thresh3") or 1
-    if recent_1d >= thresh:
+    buy_pos = [i for i, r in enumerate(rows) if r["net"] > 0]
+    quiet_gap = None
+    if buy_pos:
+        quiet_gap = (buy_pos[1] - buy_pos[0] - 1) if len(buy_pos) > 1 else buy_pos[0]
+    if recent_1d >= thresh and quiet_gap is not None and quiet_gap >= 15:
+        signal = "沉寂後進場"
+        signal_rank = 4
+    elif recent_1d >= thresh:
         signal = "大買進場"
         signal_rank = 3
     elif recent_3d >= thresh or (recent_1d > 0 and recent_3d > 0):
@@ -551,6 +634,7 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str) -> dict:
         "recent_5d": recent_5d,
         "signal": signal,
         "signal_rank": signal_rank,
+        "quiet_gap": quiet_gap,
     }
 
 
@@ -567,7 +651,7 @@ def build_special_monitor() -> dict:
     pairs = data.get("pairs") or []
     now = datetime.now(TW_TZ).date()
     end_str = f"{now.year}-{now.month}-{now.day}"
-    start = now - timedelta(days=14)
+    start = now - timedelta(days=75)
     start_str = f"{start.year}-{start.month}-{start.day}"
 
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -594,7 +678,7 @@ def build_special_monitor() -> dict:
 
 
 def get_special_monitor() -> dict:
-    return CACHE.get("tw:brokers:monitor:v1", 300, build_special_monitor)
+    return CACHE.get("tw:brokers:monitor:v2", 300, build_special_monitor)
 
 
 def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "") -> dict:
