@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -34,7 +36,7 @@ def _fetch_price_series(code: str) -> tuple[str, list[dict]]:
     for suffix in (".TW", ".TWO"):
         sym = urllib.parse.quote(f"{code}{suffix}")
         for host in ("query1", "query2"):
-            url = f"https://{host}.finance.yahoo.com/v8/finance/chart/{sym}?range=1y&interval=1d"
+            url = f"https://{host}.finance.yahoo.com/v8/finance/chart/{sym}?range=5y&interval=1d"
             try:
                 res = fetch_json(url, timeout=15)["chart"]["result"][0]
                 quote = res["indicators"]["quote"][0]
@@ -94,9 +96,40 @@ def _fetch_broker_history(code: str, broker: dict, start_str: str, end_str: str)
     return rows
 
 
-def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_date: dict[str, int]) -> dict:
+def _fetch_benchmark() -> list[dict]:
+    sym = urllib.parse.quote("^TWII")
+    for host in ("query1", "query2"):
+        url = f"https://{host}.finance.yahoo.com/v8/finance/chart/{sym}?range=5y&interval=1d"
+        try:
+            res = fetch_json(url, timeout=15)["chart"]["result"][0]
+            quote = res["indicators"]["quote"][0]
+            meta = res.get("meta") or {}
+            offset = meta.get("gmtoffset") or 8 * 3600
+            tz = timezone(timedelta(seconds=offset))
+            bars = []
+            for i, ts in enumerate(res.get("timestamp") or []):
+                o, c = quote["open"][i], quote["close"][i]
+                if o is None or c is None or o <= 0 or c <= 0:
+                    continue
+                bars.append({
+                    "date": datetime.fromtimestamp(ts, tz).strftime("%Y/%m/%d"),
+                    "open": float(o),
+                    "close": float(c),
+                })
+            if bars:
+                return bars
+        except NETWORK_ERRORS:
+            continue
+    return []
+
+
+def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_date: dict[str, int],
+                 bench_bars: list[dict], bench_idx: dict[str, int]) -> dict:
     buy_rets = {5: [], 20: []}
     sell_rets = {5: [], 20: []}
+    buy_ex = {5: [], 20: []}
+    sell_ex = {5: [], 20: []}
+    yearly_ex20: dict[str, list[float]] = {}
     recent_5d = 0
     recent_20d = 0
     recent_dates_5 = {b["date"] for b in bars[-5:]}
@@ -112,6 +145,7 @@ def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_dat
         idx = idx_by_date.get(dt)
         if idx is None or net == 0:
             continue
+        bidx = bench_idx.get(dt)
         for h in (5, 20):
             if idx + h >= len(bars):
                 continue
@@ -120,10 +154,22 @@ def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_dat
             if entry <= 0:
                 continue
             ret = (exit_p / entry - 1) * 100
+            bench_ret = None
+            if bidx is not None and bidx + h < len(bench_bars):
+                b_entry = bench_bars[bidx + 1]["open"]
+                if b_entry > 0:
+                    bench_ret = (bench_bars[bidx + h]["close"] / b_entry - 1) * 100
+            ex = (ret - bench_ret) if bench_ret is not None else None
             if net > 0:
                 buy_rets[h].append(ret)
+                if ex is not None:
+                    buy_ex[h].append(ex)
+                    if h == 20:
+                        yearly_ex20.setdefault(dt[:4], []).append(ex)
             else:
                 sell_rets[h].append(ret)
+                if ex is not None:
+                    sell_ex[h].append(ex)
 
     def win_rate(vals: list[float], positive: bool = True):
         if not vals:
@@ -131,6 +177,14 @@ def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_dat
         hits = sum(1 for v in vals if (v > 0 if positive else v < 0))
         return round(hits / len(vals) * 100, 1)
 
+    yearly = [
+        {
+            "year": int(year),
+            "win": win_rate(vals, True) if len(vals) >= 10 else None,
+            "n": len(vals),
+        }
+        for year, vals in sorted(yearly_ex20.items())
+    ]
     return {
         "name": broker["name"],
         "days": len(history),
@@ -142,41 +196,55 @@ def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_dat
         "buy_n20": len(buy_rets[20]),
         "buy_win20": win_rate(buy_rets[20], True),
         "buy_avg20": round(mean(buy_rets[20]), 2) if buy_rets[20] else None,
+        "buy_exwin5": win_rate(buy_ex[5], True),
+        "buy_exavg5": round(mean(buy_ex[5]), 2) if buy_ex[5] else None,
+        "buy_exwin20": win_rate(buy_ex[20], True),
+        "buy_exavg20": round(mean(buy_ex[20]), 2) if buy_ex[20] else None,
         "sell_n5": len(sell_rets[5]),
         "sell_win5": win_rate(sell_rets[5], False),
+        "sell_exwin5": win_rate(sell_ex[5], False),
+        "yearly20": yearly,
     }
 
 
-def build_broker_report(code: str) -> dict:
+def build_broker_report(code: str, broker_limit: int = 12) -> dict:
     code = code.strip().upper()
     if not CODE_RE.match(code):
         raise ValueError("請輸入正確的台股代號（例如 2330）")
     name, bars = _fetch_price_series(code)
     idx_by_date = {b["date"]: i for i, b in enumerate(bars)}
+    bench_bars = CACHE.get("twii:5y", 3600, _fetch_benchmark)
+    bench_idx = {b["date"]: i for i, b in enumerate(bench_bars)}
 
     now = datetime.now(TW_TZ).date()
     end_str = f"{now.year}-{now.month}-{now.day}"
     top_start = now - timedelta(days=30)
     top_start_str = f"{top_start.year}-{top_start.month}-{top_start.day}"
-    hist_start = now - timedelta(days=185)
+    hist_start = now - timedelta(days=1825)
     hist_start_str = f"{hist_start.year}-{hist_start.month}-{hist_start.day}"
 
     all_brokers = _fetch_top_brokers(code, top_start_str, end_str)
     if not all_brokers:
         raise RuntimeError(f"查不到 {code} 的分點資料")
 
-    # Take top 12 active brokers (guarantee 凱基-台北 is included if present in top 30)
-    picked = all_brokers[:12]
-    for b in all_brokers[12:]:
+    picked = all_brokers[:broker_limit]
+    for b in all_brokers[broker_limit:]:
         if "凱基-台北" in b["name"] and b not in picked:
             picked.append(b)
             break
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        histories = list(pool.map(lambda b: _fetch_broker_history(code, b, hist_start_str, end_str), picked))
+    def _history(broker: dict) -> list[dict]:
+        key = f"fubon:{code}:{broker['b']}:{broker['bhid']}:{hist_start_str}:{end_str}"
+        return CACHE.get(key, 3600, lambda: _fetch_broker_history(code, broker, hist_start_str, end_str))
 
-    results = [_eval_broker(b, h, bars, idx_by_date) for b, h in zip(picked, histories) if h]
-    results.sort(key=lambda r: ((r["buy_win20"] or 0), (r["buy_avg20"] or -99)), reverse=True)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        histories = list(pool.map(_history, picked))
+
+    results = [_eval_broker(b, h, bars, idx_by_date, bench_bars, bench_idx) for b, h in zip(picked, histories) if h]
+    results.sort(
+        key=lambda r: (r["buy_n20"] >= 20, r.get("buy_exwin20") or 0, r.get("buy_exavg20") or -99),
+        reverse=True,
+    )
 
     return {
         "code": code,
@@ -191,18 +259,19 @@ def build_broker_report(code: str) -> dict:
 
 def get_broker_report(code: str) -> dict:
     clean = code.strip().upper()
-    return CACHE.get(f"tw:brokers:{clean}", 600, lambda: build_broker_report(clean))
+    return CACHE.get(f"tw:brokers:{clean}:v5y", 1800, lambda: build_broker_report(clean))
 
 
 def _scan_one_stock(stock: dict) -> list[dict]:
     try:
-        rep = get_broker_report(stock["code"])
+        rep = CACHE.get(f"tw:brokers:{stock['code']}:v5y", 1800, lambda: build_broker_report(stock["code"], broker_limit=8))
     except Exception:
         return []
     hits = []
     for b in rep["brokers"]:
-        win20 = b.get("buy_win20")
-        if win20 is not None and b.get("buy_n20", 0) >= 5 and win20 >= 60.0 and b.get("recent_5d", 0) > 0:
+        exwin = b.get("buy_exwin20")
+        exavg = b.get("buy_exavg20")
+        if exwin is not None and b.get("buy_n20", 0) >= 30 and exwin >= 55.0 and (exavg or 0) > 0 and b.get("recent_5d", 0) > 0:
             hits.append({
                 "code": stock["code"],
                 "name": stock["name"],
@@ -213,15 +282,17 @@ def _scan_one_stock(stock: dict) -> list[dict]:
                 "recent_5d": b["recent_5d"],
                 "recent_20d": b["recent_20d"],
                 "buy_n20": b["buy_n20"],
-                "buy_win20": win20,
+                "buy_win20": b["buy_win20"],
                 "buy_avg20": b["buy_avg20"],
-                "buy_win5": b["buy_win5"],
+                "buy_exwin20": exwin,
+                "buy_exavg20": exavg,
+                "buy_exwin5": b.get("buy_exwin5"),
             })
-    hits.sort(key=lambda x: (x["buy_win20"], x["buy_avg20"] or 0), reverse=True)
+    hits.sort(key=lambda x: (x["buy_exwin20"], x["buy_exavg20"] or 0), reverse=True)
     return hits[:2]
 
 
-def build_broker_scan(limit: int = 15) -> dict:
+def build_broker_scan(limit: int = 10) -> dict:
     from tw_sectors import get_tw_sectors
 
     tw = get_tw_sectors()
@@ -246,7 +317,7 @@ def build_broker_scan(limit: int = 15) -> dict:
     with ThreadPoolExecutor(max_workers=4) as ex:
         for res in ex.map(_scan_one_stock, targets):
             picks.extend(res)
-    picks.sort(key=lambda x: (x["buy_win20"], x["buy_avg20"] or 0), reverse=True)
+    picks.sort(key=lambda x: (x["buy_exwin20"], x["buy_exavg20"] or 0), reverse=True)
     return {
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "scanned": len(targets),
@@ -255,4 +326,18 @@ def build_broker_scan(limit: int = 15) -> dict:
 
 
 def get_broker_scan() -> dict:
-    return CACHE.get("tw:brokers:scan", 900, build_broker_scan)
+    return CACHE.get("tw:brokers:scan:v5y", 900, lambda: build_broker_scan(limit=8))
+
+
+def start_broker_warmer() -> None:
+    """Pre-build the (slow) auto-scan in the background so the first click is instant."""
+
+    def _loop() -> None:
+        while True:
+            try:
+                CACHE.get("tw:brokers:scan:v5y", 0, lambda: build_broker_scan(limit=8))
+            except Exception:
+                pass
+            time.sleep(720)
+
+    threading.Thread(target=_loop, name="broker-warmer", daemon=True).start()

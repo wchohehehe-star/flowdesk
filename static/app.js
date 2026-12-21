@@ -494,11 +494,11 @@ async function loadBrokerScan() {
 }
 
 function renderBrokerScan(data) {
-  $("#headline").textContent = `已掃描今日成交前 ${data.scanned} 大熱門股，找出 ${data.picks.length} 筆「高勝率分點近 5 日仍在買」的股票。`;
+  $("#headline").textContent = `已掃描今日成交前 ${data.scanned} 大熱門股，找出 ${data.picks.length} 筆「近 5 年超額勝率高、近 5 日仍在買」的分點股票。`;
   $("#broker-stats").replaceChildren(
     stat("掃描檔數", `${data.scanned} 檔`),
     stat("符合筆數", `${data.picks.length} 筆`),
-    stat("篩選門檻", "20日勝率 ≥ 60%"),
+    stat("篩選門檻", "5年20日超額勝率 ≥ 55%"),
     stat("近期動向", "近 5 日淨買超")
   );
   $("#broker-table").replaceChildren(
@@ -509,9 +509,10 @@ function renderBrokerScan(data) {
         { label: "股價", num: true, render: (r) => r.price.toLocaleString("zh-Hant") },
         { label: "漲跌", num: true, tone: (r) => r.change_pct, render: (r) => signed(r.change_pct, 2, "%") },
         { label: "近5日買超", num: true, tone: (r) => r.recent_5d, render: (r) => `${r.recent_5d > 0 ? "+" : ""}${r.recent_5d.toLocaleString("zh-Hant")} 張` },
-        { label: "20日勝率", num: true, tone: (r) => (r.buy_win20 || 50) - 50, render: (r) => `${r.buy_win20}% (${r.buy_n20}次)` },
-        { label: "20日平均", num: true, tone: (r) => r.buy_avg20 || 0, render: (r) => signed(r.buy_avg20, 2, "%") },
-        { label: "5日勝率", num: true, tone: (r) => (r.buy_win5 || 50) - 50, render: (r) => (r.buy_win5 == null ? "—" : `${r.buy_win5}%`) },
+        { label: "20日超額勝率*", num: true, tone: (r) => (r.buy_exwin20 || 50) - 50, render: (r) => `${r.buy_exwin20}% (${r.buy_n20}次)` },
+        { label: "20日超額平均*", num: true, tone: (r) => r.buy_exavg20 || 0, render: (r) => signed(r.buy_exavg20, 2, "%") },
+        { label: "原始勝率20", num: true, tone: (r) => (r.buy_win20 || 50) - 50, render: (r) => `${r.buy_win20}%` },
+        { label: "5日超額勝率", num: true, tone: (r) => (r.buy_exwin5 || 50) - 50, render: (r) => (r.buy_exwin5 == null ? "—" : `${r.buy_exwin5}%`) },
       ],
       data.picks
     )
@@ -539,7 +540,7 @@ async function loadBrokerSingle(code) {
 }
 
 function renderBrokerSingle(data) {
-  $("#headline").textContent = `${data.code} ${data.name} 近半年主力分點勝率排行（${data.period}）。`;
+  $("#headline").textContent = `${data.code} ${data.name} 近 5 年主力分點勝率排行（${data.period}，*超額 = 贏過台股大盤）。`;
   $("#broker-stats").replaceChildren(
     stat("股票", `${data.code} ${data.name}`),
     stat("最新收盤", `${data.last_close} 元`),
@@ -552,10 +553,10 @@ function renderBrokerSingle(data) {
         { label: "主力分點", render: (r) => r.name },
         { label: "近5日淨買", num: true, tone: (r) => r.recent_5d, render: (r) => `${r.recent_5d > 0 ? "+" : ""}${r.recent_5d.toLocaleString("zh-Hant")} 張` },
         { label: "近20日淨買", num: true, tone: (r) => r.recent_20d, render: (r) => `${r.recent_20d > 0 ? "+" : ""}${r.recent_20d.toLocaleString("zh-Hant")} 張` },
-        { label: "5日買超勝率", num: true, tone: (r) => (r.buy_win5 || 50) - 50, render: (r) => (r.buy_win5 == null ? "—" : `${r.buy_win5}% (${r.buy_n5})`) },
-        { label: "5日平均", num: true, tone: (r) => r.buy_avg5 || 0, render: (r) => signed(r.buy_avg5, 2, "%") },
-        { label: "20日買超勝率", num: true, tone: (r) => (r.buy_win20 || 50) - 50, render: (r) => (r.buy_win20 == null ? "—" : `${r.buy_win20}% (${r.buy_n20})`) },
-        { label: "20日平均", num: true, tone: (r) => r.buy_avg20 || 0, render: (r) => signed(r.buy_avg20, 2, "%") },
+        { label: "20日超額勝率*", num: true, tone: (r) => (r.buy_exwin20 || 50) - 50, render: (r) => (r.buy_exwin20 == null ? "—" : `${r.buy_exwin20}% (${r.buy_n20})`) },
+        { label: "20日超額平均*", num: true, tone: (r) => r.buy_exavg20 || 0, render: (r) => signed(r.buy_exavg20, 2, "%") },
+        { label: "原始勝率20", num: true, tone: (r) => (r.buy_win20 || 50) - 50, render: (r) => (r.buy_win20 == null ? "—" : `${r.buy_win20}%`) },
+        { label: "逐年超額勝率*", render: (r) => (r.yearly20 || []).filter((y) => y.win != null).map((y) => `${String(y.year).slice(2)}年 ${y.win}%`).join(" · ") || "—" },
         { label: "5日賣對率", num: true, render: (r) => (r.sell_win5 == null ? "—" : `${r.sell_win5}% (${r.sell_n5})`) },
       ],
       data.brokers
