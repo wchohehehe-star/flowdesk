@@ -223,6 +223,58 @@ def load_institutions(day_iso: str) -> tuple[dict[str, dict], list[str]]:
     return found, notes
 
 
+def load_inst_streaks(end_iso: str, target_days: int = 5) -> dict[str, dict]:
+    """Compute consecutive buy days (up to target_days) from recent TWSE T86 daily files."""
+    import time
+
+    start = date.fromisoformat(end_iso)
+    daily: list[dict[str, dict]] = []
+    for day in recent_days(16, start):
+        if day.weekday() >= 5:
+            continue
+        try:
+            _, flows = load_listed_institutions(day)
+            if flows:
+                daily.append(flows)
+                if len(daily) >= target_days:
+                    break
+        except NETWORK_ERRORS:
+            pass
+        time.sleep(0.35)
+    if not daily:
+        return {}
+    all_codes = set(daily[0].keys())
+    streaks: dict[str, dict] = {}
+    for code in all_codes:
+        inst_s = foreign_s = trust_s = 0
+        for flows in daily:
+            row = flows.get(code)
+            if row and row["inst_shares"] > 0:
+                inst_s += 1
+            else:
+                break
+        for flows in daily:
+            row = flows.get(code)
+            if row and row["foreign_shares"] > 0:
+                foreign_s += 1
+            else:
+                break
+        for flows in daily:
+            row = flows.get(code)
+            if row and row["trust_shares"] > 0:
+                trust_s += 1
+            else:
+                break
+        if inst_s or foreign_s or trust_s:
+            streaks[code] = {
+                "inst_streak": inst_s,
+                "foreign_streak": foreign_s,
+                "trust_streak": trust_s,
+                "days_checked": len(daily),
+            }
+    return streaks
+
+
 def load_companies() -> tuple[dict[str, dict], list[str]]:
     """Common stock code -> name, industry and exchange channel."""
     found: dict[str, dict] = {}

@@ -6,6 +6,7 @@ from datetime import date, datetime
 
 from common import CACHE, NETWORK_ERRORS, TW_TZ
 from tw_data import (
+    load_inst_streaks,
     load_listed,
     load_listed_institutions,
     load_otc,
@@ -75,7 +76,11 @@ def is_caution(row: dict) -> bool:
     )
 
 
-def public_row(row: dict, aligned: bool) -> dict:
+def public_row(row: dict, aligned: bool, streak: dict | None = None) -> dict:
+    st = streak or {}
+    reasons = reasons_for(row, aligned and row["inst_shares"] is not None)
+    if st.get("inst_streak", 0) >= 2:
+        reasons.insert(0, f"三大法人連買 {st['inst_streak']} 天")
     return {
         "code": row["code"],
         "name": row["name"],
@@ -88,7 +93,10 @@ def public_row(row: dict, aligned: bool) -> dict:
         "dealer_shares": row["dealer_shares"],
         "inst_shares": row["inst_shares"],
         "inst_value": None if row["inst_value"] is None else round(row["inst_value"]),
-        "reasons": reasons_for(row, aligned and row["inst_shares"] is not None),
+        "inst_streak": st.get("inst_streak", 0),
+        "foreign_streak": st.get("foreign_streak", 0),
+        "trust_streak": st.get("trust_streak", 0),
+        "reasons": reasons,
     }
 
 
@@ -133,14 +141,15 @@ def build_report() -> dict:
     rows = listed + otc
     attach_flow(rows, institutions)
     aligned = inst_date == listed_date and bool(institutions)
+    streaks = CACHE.get(f"tw:streaks:{listed_date}", 6 * 3600, lambda: load_inst_streaks(listed_date))
 
     if aligned:
-        suitable = [public_row(row, True) for row in rows if is_suitable(row)]
+        suitable = [public_row(row, True, streaks.get(row["code"])) for row in rows if is_suitable(row)]
         suitable.sort(key=lambda row: row["inst_value"] or 0, reverse=True)
         mode = "aligned"
         headline = "收盤後：法人買超，而且股價還在漲、成交金額夠大的觀察名單。"
     else:
-        suitable = [public_row(row, False) for row in rows if is_intraday_candidate(row)]
+        suitable = [public_row(row, False, streaks.get(row["code"])) for row in rows if is_intraday_candidate(row)]
         suitable.sort(key=lambda row: row["trade_value"], reverse=True)
         for row in suitable:
             row["reasons"] = [
@@ -153,9 +162,15 @@ def build_report() -> dict:
         if inst_error:
             headline += f"（{inst_error}）"
 
-    hot = [public_row(row, aligned) for row in sorted(rows, key=lambda item: item["trade_value"], reverse=True)[:20]]
-    caution = [public_row(row, True) for row in rows if is_caution(row)]
+    hot = [public_row(row, aligned, streaks.get(row["code"])) for row in sorted(rows, key=lambda item: item["trade_value"], reverse=True)[:20]]
+    caution = [public_row(row, True, streaks.get(row["code"])) for row in rows if is_caution(row)]
     caution.sort(key=lambda row: row["inst_value"] or 0, reverse=True)
+    streak_rows = [
+        public_row(row, aligned, streaks.get(row["code"]))
+        for row in rows
+        if (streaks.get(row["code"]) or {}).get("inst_streak", 0) >= 3 and row["trade_value"] >= MIN_TRADE_VALUE
+    ]
+    streak_rows.sort(key=lambda r: (r["inst_streak"], r["inst_value"] or 0, r["trade_value"]), reverse=True)
 
     return {
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M"),
@@ -175,8 +190,10 @@ def build_report() -> dict:
             "listed_value": round(sum(row["trade_value"] for row in listed)),
             "otc_value": round(sum(row["trade_value"] for row in otc)),
             "suitable_count": len(suitable),
+            "streak_count": len(streak_rows),
         },
         "suitable": suitable[:40],
+        "streaks": streak_rows[:40],
         "hot": hot,
         "caution": caution[:15],
     }

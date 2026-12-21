@@ -173,12 +173,29 @@ def build_us_sectors() -> dict:
 
     last_day, live = market_clock(data[BENCHMARK])
     notes = [f"這幾檔沒讀到：{', '.join(failed)}"] if failed else []
+    cmf_vals = [s["cmf5"] for s in sectors if s.get("cmf5") is not None]
+    avg_cmf = sum(cmf_vals) / len(cmf_vals) if cmf_vals else 0.0
+    pos_ratio = (sum(1 for x in cmf_vals if x > 0) / len(cmf_vals) * 100) if cmf_vals else 50.0
+    spy_score = max(0.0, min(100.0, 50.0 + (bench.get("ret5") or 0.0) * 8.0))
+    cmf_score = max(0.0, min(100.0, 50.0 + avg_cmf * 200.0))
+    t_score = round(pos_ratio * 0.4 + cmf_score * 0.35 + spy_score * 0.25)
+    if t_score >= 70:
+        t_label, t_advice = "偏熱", "多頭強勢，資金廣泛流入，留意追高風險"
+    elif t_score >= 55:
+        t_label, t_advice = "偏多", "資金偏正向，適合從流入板塊挑強於大盤的領漲股"
+    elif t_score >= 45:
+        t_label, t_advice = "中性", "板塊輪動分歧，只挑最強族群"
+    elif t_score >= 30:
+        t_label, t_advice = "偏弱", "資金偏保守，減少追價"
+    else:
+        t_label, t_advice = "偏冷", "賣壓普遍，建議先觀望"
     return {
         "market": "us",
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "last_day": last_day,
         "live": live,
         "benchmark": bench,
+        "temperature": {"score": t_score, "label": t_label, "advice": t_advice},
         "notes": notes,
         "sectors": sectors,
     }

@@ -28,12 +28,14 @@
     <button type="button" class="tab active" data-view="tw">台股族群</button>
     <button type="button" class="tab" data-view="us">美股族群</button>
     <button type="button" class="tab" data-view="screen">台股法人名單</button>
+    <button type="button" class="tab" data-view="watch">★ 自選股</button>
   </nav>
 
   <p class="notice">用公開成交資料看錢往哪個族群移動，再從族群裡挑量價配合的股票。這是研究篩選，不是買賣建議，也不預測報酬。</p>
 
   <main>
     <section id="view-tw" class="view">
+      <div class="temp-bar" id="tw-temp"></div>
       <div class="stats" id="tw-stats"></div>
       <p class="explain">格子大小是成交金額占比。紅色代表這個族群今天分到的成交金額比重比上一交易日多（資金移入），綠色代表變少（資金移出）。點格子看族群裡的股票。</p>
       <div class="map" id="tw-map"></div>
@@ -46,6 +48,7 @@
     </section>
 
     <section id="view-us" class="view" hidden>
+      <div class="temp-bar" id="us-temp"></div>
       <div class="stats" id="us-stats"></div>
       <div class="windows" id="us-windows">
         <span>資金流期間</span>
@@ -68,10 +71,20 @@
       <p class="explain" id="screen-rules"></p>
       <div class="subtabs">
         <button type="button" class="chip active" data-list="suitable">觀察名單</button>
+        <button type="button" class="chip" data-list="streaks">法人連買 3 日+</button>
         <button type="button" class="chip" data-list="hot">成交金額最多</button>
         <button type="button" class="chip" data-list="caution">法人買超但股價下跌</button>
       </div>
       <div class="table-wrap" id="screen-table"></div>
+    </section>
+
+    <section id="view-watch" class="view" hidden>
+      <div class="watch-add">
+        <input id="watch-input" type="text" placeholder="輸入代號加入自選（例：2330 或 NVDA）" autocomplete="off">
+        <button id="watch-add-btn" type="button">加入自選</button>
+      </div>
+      <p class="explain">在任何分頁點股票旁邊的 ☆ 就能收藏，存在這支手機／瀏覽器裡，重開不會不見。</p>
+      <div id="watch-list"></div>
     </section>
   </main>
 

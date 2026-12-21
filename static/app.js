@@ -97,10 +97,70 @@ function table(columns, rows, onRow) {
   return wrap;
 }
 
-function nameCell(name, code) {
+const WATCH_KEY = "flowdesk_watchlist";
+
+function getWatchlist() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(WATCH_KEY) || "[]");
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveWatchlist(list) {
+  try {
+    localStorage.setItem(WATCH_KEY, JSON.stringify(list));
+  } catch {}
+}
+
+function isWatched(key) {
+  return getWatchlist().includes(key);
+}
+
+function toggleWatch(key) {
+  const list = getWatchlist();
+  const idx = list.indexOf(key);
+  if (idx >= 0) list.splice(idx, 1);
+  else list.unshift(key);
+  saveWatchlist(list);
+  if (state.view === "watch") renderWatch();
+  else if (RENDERERS[state.view] && state.data[state.view]) RENDERERS[state.view]();
+}
+
+function starBtn(key) {
+  const on = isWatched(key);
+  const btn = el("button", `star ${on ? "on" : ""}`, on ? "★" : "☆");
+  btn.type = "button";
+  btn.title = on ? "移出自選" : "加入自選";
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleWatch(key);
+  });
+  return btn;
+}
+
+function renderTemp(target, temp) {
+  target.replaceChildren();
+  if (!temp) return;
+  const head = el("div", "temp-head");
+  const title = el("strong", "", `大盤溫度：${temp.label}`);
+  const score = el("span", `temp-score ${temp.score >= 55 ? "up" : temp.score < 45 ? "down" : ""}`, `${temp.score} / 100`);
+  head.append(title, score);
+  const track = el("div", "temp-track");
+  const dot = el("div", "temp-dot");
+  dot.style.left = `${Math.max(2, Math.min(98, temp.score))}%`;
+  track.append(dot);
+  target.append(head, track, el("div", "muted", temp.advice));
+}
+
+function nameCell(name, code, watchKey) {
   const box = el("div");
   box.append(el("div", "name", name), el("div", "code", code));
-  return box;
+  if (!watchKey) return box;
+  const row = el("div", "name-row");
+  row.append(starBtn(watchKey), box);
+  return row;
 }
 
 function reasonList(reasons) {
@@ -162,6 +222,7 @@ function renderTw() {
   $("#headline").textContent = data.has_baseline
     ? `${session}，與 ${data.base_date} 比較各族群分到的成交金額比重。`
     : `${session}。前一交易日資料暫缺，先用族群加權漲跌排序。`;
+  renderTemp($("#tw-temp"), data.temperature);
   $("#tw-stats").replaceChildren(
     stat("行情", session),
     stat("全市場成交（估）", money(data.total_value)),
@@ -245,7 +306,7 @@ function renderTwDetail(sector, data) {
     for (const stock of sector.picks) {
       const card = el("div", "card");
       const top = el("div", "card-top");
-      top.append(nameCell(stock.name, `${stock.code} · ${stock.market}`), el("strong", tone(stock.change_pct), signed(stock.change_pct, 2, "%")));
+      top.append(nameCell(stock.name, `${stock.code} · ${stock.market}`, stock.code), el("strong", tone(stock.change_pct), signed(stock.change_pct, 2, "%")));
       card.append(top, el("div", "muted", `${stock.price.toLocaleString("zh-Hant")} 元 · 成交 ${money(stock.value)}`), reasonList(stock.reasons));
       cards.append(card);
     }
@@ -256,12 +317,13 @@ function renderTwDetail(sector, data) {
   box.append(
     table(
       [
-        { label: "股票", render: (s) => nameCell(s.name, `${s.code} · ${s.market}`) },
+        { label: "股票", render: (s) => nameCell(s.name, `${s.code} · ${s.market}`, s.code) },
         { label: "股價", num: true, render: (s) => s.price.toLocaleString("zh-Hant") },
         { label: "漲跌", num: true, tone: (s) => s.change_pct, render: (s) => signed(s.change_pct, 2, "%") },
         { label: "成交（估）", num: true, render: (s) => money(s.value) },
         { label: "買盤位置", num: true, tone: (s) => s.pressure, render: (s) => signed(s.pressure, 0) },
         { label: "量能", num: true, render: (s) => (s.rvol == null ? "—" : `${s.rvol.toFixed(2)} 倍`) },
+        { label: "連買", num: true, tone: (s) => s.inst_streak || 0, render: (s) => (s.inst_streak >= 2 ? `${s.inst_streak} 天` : "—") },
         { label: "法人", num: true, tone: (s) => s.inst_value, render: (s) => money(s.inst_value) },
       ],
       sector.stocks
@@ -277,6 +339,7 @@ function renderUs() {
   const w = state.usWindow;
   const bench = data.benchmark;
   $("#headline").textContent = `美股資料到 ${data.last_day}（美東），${data.live ? "盤中、每 5 分鐘更新" : "目前休市"}。以 SPY 當大盤比較。`;
+  renderTemp($("#us-temp"), data.temperature);
   $("#us-stats").replaceChildren(
     stat("資料日（美東）", data.last_day || "—"),
     stat(`SPY ${w} 日`, signed(bench[`ret${w}`], 2, "%"), tone(bench[`ret${w}`])),
@@ -348,7 +411,7 @@ function renderUsDetail(sector) {
     for (const stock of sector.picks) {
       const card = el("div", "card");
       const top = el("div", "card-top");
-      top.append(nameCell(stock.symbol, stock.name), el("strong", tone(stock.ret1), signed(stock.ret1, 2, "%")));
+      top.append(nameCell(stock.symbol, stock.name, stock.symbol), el("strong", tone(stock.ret1), signed(stock.ret1, 2, "%")));
       card.append(top, el("div", "muted", `$${stock.price}`), reasonList(stock.reasons));
       cards.append(card);
     }
@@ -359,7 +422,7 @@ function renderUsDetail(sector) {
   box.append(
     table(
       [
-        { label: "股票", render: (s) => nameCell(s.symbol, s.name) },
+        { label: "股票", render: (s) => nameCell(s.symbol, s.name, s.symbol) },
         { label: "價格", num: true, render: (s) => (s.price == null ? "—" : `$${s.price}`) },
         { label: "1 日", num: true, tone: (s) => s.ret1, render: (s) => signed(s.ret1, 2, "%") },
         { label: "5 日", num: true, tone: (s) => s.ret5, render: (s) => signed(s.ret5, 2, "%") },
@@ -393,10 +456,11 @@ function renderScreen() {
   $("#screen-table").replaceChildren(
     table(
       [
-        { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.market}`) },
+        { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.market}`, r.code) },
         { label: "股價", num: true, render: (r) => r.close.toLocaleString("zh-Hant") },
         { label: "漲跌", num: true, tone: (r) => r.change_pct, render: (r) => signed(r.change_pct, 2, "%") },
         { label: "成交金額", num: true, render: (r) => money(r.trade_value) },
+        { label: "連買", num: true, tone: (r) => r.inst_streak || 0, render: (r) => (r.inst_streak >= 2 ? `${r.inst_streak} 天` : "—") },
         { label: "外資", num: true, tone: (r) => r.foreign_shares, render: (r) => lots(r.foreign_shares) },
         { label: "投信", num: true, tone: (r) => r.trust_shares, render: (r) => lots(r.trust_shares) },
         { label: "自營", num: true, tone: (r) => r.dealer_shares, render: (r) => lots(r.dealer_shares) },
@@ -408,9 +472,70 @@ function renderScreen() {
   );
 }
 
+/* Watchlist */
+
+function findWatchedStock(code) {
+  const tw = state.data.tw;
+  if (tw) {
+    for (const sector of tw.sectors) {
+      const hit = sector.stocks.find((s) => s.code === code);
+      if (hit) {
+        return {
+          code,
+          name: hit.name,
+          group: `${sector.name}（${SIGNAL_LABEL[sector.signal]}）`,
+          price: hit.price.toLocaleString("zh-Hant"),
+          change: hit.change_pct,
+          extra: `成交 ${money(hit.value)}${hit.inst_streak >= 2 ? ` · 連買 ${hit.inst_streak} 天` : ""}`,
+        };
+      }
+    }
+  }
+  const us = state.data.us;
+  if (us) {
+    for (const sector of us.sectors) {
+      const hit = sector.stocks.find((s) => s.symbol === code);
+      if (hit) {
+        return {
+          code,
+          name: hit.name,
+          group: `${sector.label}（${sector.symbol}）`,
+          price: hit.price == null ? "—" : `$${hit.price}`,
+          change: hit.ret1,
+          extra: `5日資金流 ${signed(hit.cmf5, 2)} · 20日比大盤 ${signed(hit.rs20, 2)}`,
+        };
+      }
+    }
+  }
+  return { code, name: code, group: "尚未在已載入名單中", price: "—", change: null, extra: "請先開啟台股族群或美股族群載入行情" };
+}
+
+function renderWatch() {
+  const list = getWatchlist();
+  $("#headline").textContent = `自選股共 ${list.length} 檔，存在這台裝置的瀏覽器裡。`;
+  const box = $("#watch-list");
+  if (!list.length) {
+    box.replaceChildren(el("p", "muted", "目前還沒有自選股。去台股族群、美股族群或法人名單點 ☆ 即可加入。"));
+    return;
+  }
+  const rows = list.map(findWatchedStock);
+  box.replaceChildren(
+    table(
+      [
+        { label: "股票", render: (r) => nameCell(r.name, r.code, r.code) },
+        { label: "所屬族群", render: (r) => r.group },
+        { label: "股價", num: true, render: (r) => r.price },
+        { label: "漲跌", num: true, tone: (r) => r.change || 0, render: (r) => (r.change == null ? "—" : signed(r.change, 2, "%")) },
+        { label: "摘要", render: (r) => r.extra },
+      ],
+      rows
+    )
+  );
+}
+
 /* Loading and navigation */
 
-const RENDERERS = { tw: renderTw, us: renderUs, screen: renderScreen };
+const RENDERERS = { tw: renderTw, us: renderUs, screen: renderScreen, watch: renderWatch };
 
 function renderLive() {
   const data = state.data[state.view];
@@ -450,7 +575,15 @@ async function load(view, quiet = false) {
 function show(view) {
   state.view = view;
   for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.view === view);
-  for (const name of Object.keys(ENDPOINTS)) $(`#view-${name}`).hidden = name !== view;
+  for (const name of ["tw", "us", "screen", "watch"]) $(`#view-${name}`).hidden = name !== view;
+  if (view === "watch") {
+    renderWatch();
+    if (!state.data.tw) load("tw", true).then(() => state.view === "watch" && renderWatch());
+    if (!state.data.us) load("us", true).then(() => state.view === "watch" && renderWatch());
+    $("#status").textContent = "自選股已儲存於本機瀏覽器。";
+    renderLive();
+    return;
+  }
   if (state.data[view]) {
     RENDERERS[view]();
     $("#status").textContent = `更新時間 ${state.data[view].generated_at}`;
@@ -460,6 +593,20 @@ function show(view) {
   renderLive();
   if (!state.data[view]) load(view);
 }
+
+function addWatchFromInput() {
+  const input = $("#watch-input");
+  const code = (input.value || "").trim().toUpperCase();
+  if (!code) return;
+  if (!isWatched(code)) toggleWatch(code);
+  input.value = "";
+  renderWatch();
+}
+
+$("#watch-add-btn").addEventListener("click", addWatchFromInput);
+$("#watch-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") addWatchFromInput();
+});
 
 for (const tab of document.querySelectorAll(".tab")) {
   tab.addEventListener("click", () => show(tab.dataset.view));

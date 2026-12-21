@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from common import CACHE, TW_TZ
-from tw_data import EXCLUDED_INDUSTRIES, load_baseline, load_companies, load_institutions, load_live_quotes
+from tw_data import EXCLUDED_INDUSTRIES, load_baseline, load_companies, load_inst_streaks, load_institutions, load_live_quotes
 
 LIVE_TTL = 45
 SESSION_OPEN_MINUTE = 9 * 60
@@ -41,10 +41,30 @@ def close_location(high: float, low: float, price: float) -> float:
     return ((price - low) - (high - price)) / (high - low)
 
 
+def market_temperature(up: int, down: int, avg_pressure: float, inflow_n: int, outflow_n: int) -> dict:
+    breadth = (up / (up + down) * 100) if (up + down) else 50.0
+    pressure_score = max(0.0, min(100.0, (avg_pressure + 100.0) / 2.0))
+    sector_score = (inflow_n / (inflow_n + outflow_n) * 100) if (inflow_n + outflow_n) else 50.0
+    score = round(breadth * 0.45 + pressure_score * 0.30 + sector_score * 0.25)
+    if score >= 70:
+        label, advice = "偏熱", "多頭強勢，順勢看主流但別過度追高"
+    elif score >= 55:
+        label, advice = "偏多", "氣氛不錯，適合從資金移入族群挑強勢股"
+    elif score >= 45:
+        label, advice = "中性", "族群輪動為主，精選量價配合個股"
+    elif score >= 30:
+        label, advice = "偏弱", "賣壓較重，少追高、縮小部位"
+    else:
+        label, advice = "偏冷", "大盤弱勢，建議先觀望"
+    return {"score": score, "label": label, "advice": advice}
+
+
 def pick_reasons(stock: dict) -> list[str]:
     reasons = [f"漲 {stock['change_pct']:.2f}%，還沒到漲停附近", f"價位在今日區間偏高（{stock['pressure']:+.0f}）"]
     if stock["rvol"] is not None:
         reasons.append(f"成交量能是昨天同時段的 {stock['rvol']:.1f} 倍")
+    if stock.get("inst_streak") and stock["inst_streak"] >= 2:
+        reasons.append(f"三大法人連買 {stock['inst_streak']} 天")
     if stock["inst_value"]:
         side = "買超" if stock["inst_value"] > 0 else "賣超"
         reasons.append(f"三大法人{side} {abs(stock['inst_value']) / 1e8:.2f} 億")
@@ -89,6 +109,8 @@ def build_tw_sectors() -> dict:
     if not live:
         institutions, inst_notes = CACHE.get(f"tw:inst:{quote_date}", 600, lambda: load_institutions(quote_date))
         notes += inst_notes
+    streak_ref = quote_date if institutions else (base_date or quote_date)
+    streaks = CACHE.get(f"tw:streaks:{streak_ref}", 6 * 3600, lambda: load_inst_streaks(streak_ref))
 
     groups: dict[str, list[dict]] = {}
     for code, quote in quotes.items():
@@ -97,6 +119,7 @@ def build_tw_sectors() -> dict:
             continue
         prev_value = baseline.get(code)
         flow = institutions.get(code)
+        st = streaks.get(code) or {}
         stock = {
             "code": code,
             "name": info["name"],
@@ -108,6 +131,7 @@ def build_tw_sectors() -> dict:
             "pressure": round(close_location(quote["high"], quote["low"], quote["price"]) * 100),
             "rvol": round(quote["value"] / (prev_value * progress), 2) if prev_value else None,
             "inst_value": round(flow["inst_shares"] * quote["price"]) if flow else None,
+            "inst_streak": st.get("inst_streak", 0),
         }
         groups.setdefault(info["industry"], []).append(stock)
 
@@ -158,6 +182,11 @@ def build_tw_sectors() -> dict:
             stock.pop("prev_value", None)
 
     all_stocks = [s for stocks in groups.values() for s in stocks]
+    up_count = sum(1 for s in all_stocks if s["change_pct"] > 0)
+    down_count = sum(1 for s in all_stocks if s["change_pct"] < 0)
+    avg_pressure = (sum(s["value"] * s["pressure"] for s in all_stocks) / total_value) if total_value else 0.0
+    inflow_n = sum(1 for s in sectors if s["signal"] == "inflow")
+    outflow_n = sum(1 for s in sectors if s["signal"] == "outflow")
     return {
         "market": "tw",
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
@@ -169,8 +198,9 @@ def build_tw_sectors() -> dict:
         "has_baseline": has_baseline,
         "has_institutions": bool(institutions),
         "total_value": total_value,
-        "up": sum(1 for s in all_stocks if s["change_pct"] > 0),
-        "down": sum(1 for s in all_stocks if s["change_pct"] < 0),
+        "up": up_count,
+        "down": down_count,
+        "temperature": market_temperature(up_count, down_count, avg_pressure, inflow_n, outflow_n),
         "notes": notes,
         "sectors": sectors,
     }
