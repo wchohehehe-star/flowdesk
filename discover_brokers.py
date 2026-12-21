@@ -1,0 +1,170 @@
+"""Resumable offline builder for stock-specific high-win-rate broker pairs.
+
+Run in batches (can be spread across days without hitting rate limits):
+    python discover_brokers.py --batch 30
+
+Progress is saved after every stock to `.cache/broker_discovery_progress.json`,
+and the filtered golden pairs are exported to `special_brokers.json` (which the
+web app uses for fast daily monitoring).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from datetime import datetime
+from pathlib import Path
+from statistics import mean
+
+from common import TW_TZ
+from tw_brokers import build_broker_report
+from tw_sectors import get_tw_sectors
+
+ROOT = Path(__file__).resolve().parent
+PROGRESS_FILE = ROOT / ".cache" / "broker_discovery_progress.json"
+OUTPUT_FILE = ROOT / "special_brokers.json"
+
+
+def _load_progress() -> dict:
+    if PROGRESS_FILE.exists():
+        return json.loads(PROGRESS_FILE.read_text(encoding="utf-8"))
+    return {"scanned": {}, "updated_at": None}
+
+
+def _save_progress(prog: dict) -> None:
+    PROGRESS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    prog["updated_at"] = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    PROGRESS_FILE.write_text(json.dumps(prog, ensure_ascii=False), encoding="utf-8")
+
+
+def _build_universe(min_val: float, max_val: float) -> list[dict]:
+    tw = get_tw_sectors()
+    seen = set()
+    stocks = []
+    for sector in tw["sectors"]:
+        for s in sector["stocks"]:
+            code = s["code"]
+            if code in seen:
+                continue
+            seen.add(code)
+            val = s.get("value") or 0
+            if min_val <= val <= max_val:
+                stocks.append({
+                    "code": code,
+                    "name": s["name"],
+                    "sector": sector["name"],
+                    "value": val,
+                })
+    stocks.sort(key=lambda x: x["value"], reverse=True)
+    return stocks
+
+
+def _export_special_pairs(prog: dict) -> list[dict]:
+    scanned = prog.get("scanned", {})
+    broker_pool: dict[str, list[tuple[str, float]]] = {}
+    for code, entry in scanned.items():
+        for b in entry.get("brokers", []):
+            score = b.get("big_exwin3")
+            if score is not None and b.get("big_n3", 0) >= 20:
+                broker_pool.setdefault(b["name"], []).append((code, score))
+
+    pairs = []
+    for code, entry in scanned.items():
+        for b in entry.get("brokers", []):
+            big_win = b.get("big_exwin3")
+            big_avg = b.get("big_exwavg3")
+            cont = b.get("cont_given3")
+            if (
+                big_win is not None
+                and b.get("big_n3", 0) >= 35
+                and big_win >= 53.0
+                and (big_avg or 0) > 0.3
+                and (cont is not None and cont >= 55.0)
+            ):
+                others = [w for c, w in broker_pool.get(b["name"], []) if c != code]
+                other_avg = round(mean(others), 1) if others else None
+                specificity = round(big_win - other_avg, 1) if other_avg is not None else None
+                if specificity is not None and specificity < 2.0:
+                    continue
+                pairs.append({
+                    "code": code,
+                    "name": entry["name"],
+                    "sector": entry.get("sector", ""),
+                    "broker": b["name"],
+                    "b": b.get("b", ""),
+                    "bhid": b.get("bhid", ""),
+                    "big_thresh3": b.get("big_thresh3"),
+                    "big_n3": b.get("big_n3"),
+                    "big_exwin3": big_win,
+                    "big_exwavg3": big_avg,
+                    "fast3": b.get("fast3"),
+                    "cont_given3": cont,
+                    "cont_rate": b.get("cont_rate"),
+                    "weak_big_exwin3": b.get("weak_big_exwin3"),
+                    "weak_big_n3": b.get("weak_big_n3"),
+                    "other_avg": other_avg,
+                    "specificity": specificity,
+                })
+
+    pairs.sort(
+        key=lambda x: (
+            x["specificity"] if x["specificity"] is not None else 0,
+            x["big_exwin3"],
+            x["cont_given3"] or 0,
+        ),
+        reverse=True,
+    )
+    out = {
+        "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "scanned_stocks": len(scanned),
+        "pairs": pairs,
+    }
+    OUTPUT_FILE.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    return pairs
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Discover stock-specific high-win-rate broker pairs in batches.")
+    parser.add_argument("--batch", type=int, default=25, help="How many new stocks to scan in this run.")
+    parser.add_argument("--min-val", type=float, default=50_000_000, help="Min daily trade value (TWD).")
+    parser.add_argument("--max-val", type=float, default=2_000_000_000, help="Max daily trade value (TWD).")
+    parser.add_argument("--sleep", type=float, default=1.0, help="Pause seconds between stocks.")
+    args = parser.parse_args()
+
+    prog = _load_progress()
+    universe = _build_universe(args.min_val, args.max_val)
+    pending = [s for s in universe if s["code"] not in prog["scanned"]]
+    todo = pending[: args.batch]
+    print(f"中型股母體 {len(universe)} 檔 | 已掃 {len(prog['scanned'])} 檔 | 本次將掃 {len(todo)} 檔", flush=True)
+
+    for idx, stock in enumerate(todo, 1):
+        code = stock["code"]
+        t0 = time.time()
+        try:
+            rep = build_broker_report(code, broker_limit=8)
+            prog["scanned"][code] = {
+                "name": stock["name"],
+                "sector": stock["sector"],
+                "scanned_at": datetime.now(TW_TZ).strftime("%Y-%m-%d"),
+                "brokers": rep["brokers"],
+            }
+            _save_progress(prog)
+            print(f"  [{idx}/{len(todo)}] {code} {stock['name']} 完成 ({len(rep['brokers'])}家, {time.time()-t0:.1f}s)", flush=True)
+        except Exception as exc:
+            print(f"  [{idx}/{len(todo)}] {code} {stock['name']} 略過: {exc}", flush=True)
+        if idx < len(todo):
+            time.sleep(args.sleep)
+
+    pairs = _export_special_pairs(prog)
+    print(f"\n已輸出 {len(pairs)} 組黃金配對到 {OUTPUT_FILE}（累計已掃 {len(prog['scanned'])} 檔）", flush=True)
+    for p in pairs[:10]:
+        print(
+            f"  {p['code']} {p['name']} | {p['broker']} | 大買3日:{p['big_exwin3']}% (>={p['big_thresh3']}張) "
+            f"加權:{p['big_exwavg3']}% 續漲:{p['cont_given3']}% 專屬:{p['specificity']}pp",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()

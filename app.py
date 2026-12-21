@@ -13,7 +13,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from tw_brokers import get_broker_report, get_broker_scan, start_broker_warmer
+from tw_brokers import get_broker_report, get_broker_scan, get_special_monitor, get_stock_chart, start_broker_warmer
 from tw_screen import get_report
 from tw_sectors import get_tw_sectors
 from us_sectors import get_us_sectors
@@ -175,6 +175,25 @@ class Handler(BaseHTTPRequestHandler):
             error = (query.get("error") or [""])[0] == "1"
             next_url = safe_next((query.get("next") or ["/"])[0])
             self.send_body(200, login_page(error, next_url), "text/html; charset=utf-8")
+            return
+        if path == "/api/tw/chart":
+            query = urllib.parse.parse_qs(parsed.query)
+            code = (query.get("code") or [""])[0]
+            b = (query.get("b") or [""])[0]
+            bhid = (query.get("bhid") or [""])[0]
+            broker_name = (query.get("broker") or [""])[0]
+            try:
+                self.send_json(200, get_stock_chart(code, b, bhid, broker_name))
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self.send_json(502, {"error": str(exc)})
+            return
+        if path == "/api/tw/brokers/monitor":
+            try:
+                self.send_json(200, get_special_monitor())
+            except Exception as exc:
+                self.send_json(502, {"error": str(exc)})
             return
         if path == "/api/tw/brokers/scan":
             try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -9,6 +10,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from statistics import mean
 
 from common import CACHE, NETWORK_ERRORS, TW_TZ, USER_AGENT, fetch_json, parse_number
@@ -264,6 +266,8 @@ def _eval_broker(broker: dict, history: list[dict], bars: list[dict], idx_by_dat
 
     return {
         "name": broker["name"],
+        "b": broker["b"],
+        "bhid": broker["bhid"],
         "days": len(history),
         "recent_5d": recent_5d,
         "recent_20d": recent_20d,
@@ -443,6 +447,8 @@ def build_broker_scan(limit: int = 12) -> dict:
                     "price": stock["price"],
                     "change_pct": stock["change_pct"],
                     "broker": b["name"],
+                    "b": b.get("b", ""),
+                    "bhid": b.get("bhid", ""),
                     "recent_5d": b["recent_5d"],
                     "recent_20d": b["recent_20d"],
                     "buy_n20": b["buy_n20"],
@@ -512,3 +518,125 @@ def start_broker_warmer() -> None:
             time.sleep(720)
 
     threading.Thread(target=_loop, name="broker-warmer", daemon=True).start()
+
+
+SPECIAL_FILE = Path(__file__).resolve().parent / "special_brokers.json"
+
+
+def _check_one_pair(pair: dict, start_str: str, end_str: str) -> dict:
+    broker = {"b": pair.get("b", ""), "bhid": pair.get("bhid", ""), "name": pair["broker"]}
+    rows = _fetch_broker_history(pair["code"], broker, start_str, end_str) if broker["b"] and broker["bhid"] else []
+    recent_1d = rows[0]["net"] if rows else 0
+    recent_1d_date = rows[0]["date"] if rows else ""
+    recent_3d = sum(r["net"] for r in rows[:3])
+    recent_5d = sum(r["net"] for r in rows[:5])
+    thresh = pair.get("big_thresh3") or 1
+    if recent_1d >= thresh:
+        signal = "大買進場"
+        signal_rank = 3
+    elif recent_3d >= thresh or (recent_1d > 0 and recent_3d > 0):
+        signal = "開始買入"
+        signal_rank = 2
+    elif recent_5d > 0:
+        signal = "偏多觀察"
+        signal_rank = 1
+    else:
+        signal = "觀望"
+        signal_rank = 0
+    return {
+        **pair,
+        "last_date": recent_1d_date,
+        "recent_1d": recent_1d,
+        "recent_3d": recent_3d,
+        "recent_5d": recent_5d,
+        "signal": signal,
+        "signal_rank": signal_rank,
+    }
+
+
+def build_special_monitor() -> dict:
+    if not SPECIAL_FILE.exists():
+        return {
+            "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "scanned_stocks": 0,
+            "total_pairs": 0,
+            "active_count": 0,
+            "pairs": [],
+        }
+    data = json.loads(SPECIAL_FILE.read_text(encoding="utf-8"))
+    pairs = data.get("pairs") or []
+    now = datetime.now(TW_TZ).date()
+    end_str = f"{now.year}-{now.month}-{now.day}"
+    start = now - timedelta(days=14)
+    start_str = f"{start.year}-{start.month}-{start.day}"
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        checked = list(pool.map(lambda p: _check_one_pair(p, start_str, end_str), pairs[:40]))
+
+    checked.sort(
+        key=lambda x: (
+            x["signal_rank"],
+            x["recent_3d"] if x["signal_rank"] > 0 else 0,
+            x.get("specificity") or 0,
+            x.get("big_exwin3") or 0,
+        ),
+        reverse=True,
+    )
+    active_count = sum(1 for x in checked if x["signal_rank"] >= 2)
+    return {
+        "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "list_updated_at": data.get("generated_at", ""),
+        "scanned_stocks": data.get("scanned_stocks", 0),
+        "total_pairs": len(pairs),
+        "active_count": active_count,
+        "pairs": checked,
+    }
+
+
+def get_special_monitor() -> dict:
+    return CACHE.get("tw:brokers:monitor:v1", 300, build_special_monitor)
+
+
+def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "") -> dict:
+    clean = code.strip().upper()
+    if not CODE_RE.match(clean):
+        raise ValueError("請輸入正確的台股代號")
+
+    def _build() -> dict:
+        name, bars = _fetch_price_series(clean)
+        recent = bars[-90:]
+        net_by_date: dict[str, int] = {}
+        if b and bhid:
+            now = datetime.now(TW_TZ).date()
+            end_str = f"{now.year}-{now.month}-{now.day}"
+            start = now - timedelta(days=150)
+            start_str = f"{start.year}-{start.month}-{start.day}"
+            rows = _fetch_broker_history(clean, {"b": b, "bhid": bhid, "name": broker_name}, start_str, end_str)
+            net_by_date = {r["date"]: r["net"] for r in rows}
+        points = [
+            {
+                "date": bar["date"],
+                "open": round(bar["open"], 2),
+                "close": round(bar["close"], 2),
+                "net": net_by_date.get(bar["date"], 0),
+            }
+            for bar in recent
+        ]
+        closes = [p["close"] for p in points]
+        last_close = closes[-1] if closes else 0
+        prev_close = closes[-2] if len(closes) >= 2 else last_close
+        chg_pct = round((last_close / prev_close - 1) * 100, 2) if prev_close else 0.0
+        return {
+            "code": clean,
+            "name": name,
+            "broker": broker_name,
+            "has_broker": bool(b and bhid),
+            "last_close": last_close,
+            "change_pct": chg_pct,
+            "high": max(closes) if closes else 0,
+            "low": min(closes) if closes else 0,
+            "points": points,
+        }
+
+    key = f"tw:chart:{clean}:{b}:{bhid}"
+    return CACHE.get(key, 300, _build)

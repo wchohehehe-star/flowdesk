@@ -154,13 +154,102 @@ function renderTemp(target, temp) {
   target.append(head, track, el("div", "muted", temp.advice));
 }
 
-function nameCell(name, code, watchKey) {
+function nameCell(name, code, watchKey, brokerInfo) {
   const box = el("div");
   box.append(el("div", "name", name), el("div", "code", code));
+  if (watchKey && /^[0-9]{4,6}$/.test(watchKey)) {
+    box.className = "name-link";
+    box.title = "點我看股價走勢圖";
+    box.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openStockChart(watchKey, brokerInfo || null);
+    });
+  }
   if (!watchKey) return box;
   const row = el("div", "name-row");
   row.append(starBtn(watchKey), box);
   return row;
+}
+
+function renderChartSvg(data) {
+  const pts = data.points || [];
+  if (pts.length < 2) return el("p", "muted", "資料不足，無法繪圖。");
+  const W = 700, H = data.has_broker ? 320 : 220;
+  const padL = 52, padR = 16, padT = 16, priceH = 165, gap = 22, barH = 85;
+  const plotW = W - padL - padR;
+  const closes = pts.map((p) => p.close);
+  const minP = Math.min(...closes), maxP = Math.max(...closes);
+  const spanP = maxP - minP || 1;
+  const xAt = (i) => padL + (i / (pts.length - 1)) * plotW;
+  const yPrice = (v) => padT + (1 - (v - minP) / spanP) * priceH;
+
+  const lineD = pts.map((p, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yPrice(p.close).toFixed(1)}`).join(" ");
+  const areaD = `${lineD} L${xAt(pts.length - 1).toFixed(1)},${(padT + priceH).toFixed(1)} L${xAt(0).toFixed(1)},${(padT + priceH).toFixed(1)} Z`;
+  const stroke = data.change_pct >= 0 ? "#c0392b" : "#1e8449";
+
+  let brokerSvg = "";
+  if (data.has_broker) {
+    const barTop = padT + priceH + gap;
+    const midY = barTop + barH / 2;
+    const maxAbs = Math.max(1, ...pts.map((p) => Math.abs(p.net || 0)));
+    const bw = Math.max(2, plotW / pts.length - 1.5);
+    const bars = pts.map((p, i) => {
+      if (!p.net) return "";
+      const h = (Math.abs(p.net) / maxAbs) * (barH / 2 - 4);
+      const y = p.net > 0 ? midY - h : midY;
+      const color = p.net > 0 ? "#c0392b" : "#1e8449";
+      return `<rect x="${(xAt(i) - bw / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, h).toFixed(1)}" fill="${color}" opacity="0.85"><title>${p.date} ${p.net > 0 ? "+" : ""}${p.net}張</title></rect>`;
+    }).join("");
+    brokerSvg = `
+      <line x1="${padL}" y1="${midY}" x2="${W - padR}" y2="${midY}" stroke="#d9c8b0" stroke-dasharray="3,3" />
+      <text x="${padL}" y="${barTop - 4}" font-size="11" fill="#6b5e4e">${data.broker} 每日買賣超（紅買／綠賣，最大 ${maxAbs.toLocaleString("zh-Hant")} 張）</text>
+      ${bars}`;
+  }
+
+  const wrap = el("div");
+  wrap.innerHTML = `<svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
+    <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="#eee4d6" />
+    <line x1="${padL}" y1="${padT + priceH}" x2="${W - padR}" y2="${padT + priceH}" stroke="#d9c8b0" />
+    <text x="${padL - 6}" y="${padT + 10}" text-anchor="end" font-size="11" fill="#6b5e4e">${maxP.toFixed(1)}</text>
+    <text x="${padL - 6}" y="${padT + priceH}" text-anchor="end" font-size="11" fill="#6b5e4e">${minP.toFixed(1)}</text>
+    <path d="${areaD}" fill="${stroke}" opacity="0.08" />
+    <path d="${lineD}" fill="none" stroke="${stroke}" stroke-width="2" />
+    <text x="${padL}" y="${padT + priceH + 14}" font-size="11" fill="#6b5e4e">${pts[0].date}</text>
+    <text x="${W - padR}" y="${padT + priceH + 14}" text-anchor="end" font-size="11" fill="#6b5e4e">${pts[pts.length - 1].date}</text>
+    ${brokerSvg}
+  </svg>`;
+  return wrap;
+}
+
+async function openStockChart(code, brokerInfo) {
+  const modal = $("#chart-modal");
+  modal.hidden = false;
+  $("#chart-title").textContent = `${code} 載入中…`;
+  $("#chart-sub").textContent = brokerInfo?.broker ? `同步載入 ${brokerInfo.broker} 近 90 日買賣超…` : "近 90 個交易日股價走勢";
+  $("#chart-stats").replaceChildren();
+  $("#chart-body").replaceChildren(el("p", "muted", "載入圖表中…"));
+  try {
+    const qs = new URLSearchParams({ code });
+    if (brokerInfo?.b && brokerInfo?.bhid) {
+      qs.set("b", brokerInfo.b);
+      qs.set("bhid", brokerInfo.bhid);
+      qs.set("broker", brokerInfo.broker || "");
+    }
+    const resp = await fetch(`/api/tw/chart?${qs.toString()}`, { cache: "no-store" });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || "無法載入圖表");
+    $("#chart-title").textContent = `${data.code} ${data.name}`;
+    $("#chart-sub").textContent = data.has_broker ? `近 90 日股價 ＋ ${data.broker} 買賣超對照` : "近 90 個交易日股價走勢";
+    $("#chart-stats").replaceChildren(
+      stat("最新收盤", `${data.last_close} 元`),
+      stat("單日漲跌", signed(data.change_pct, 2, "%")),
+      stat("90日最高", `${data.high} 元`),
+      stat("90日最低", `${data.low} 元`)
+    );
+    $("#chart-body").replaceChildren(renderChartSvg(data));
+  } catch (err) {
+    $("#chart-body").replaceChildren(el("p", "muted", `載入失敗：${err.message}`));
+  }
 }
 
 function reasonList(reasons) {
@@ -474,6 +563,57 @@ function renderScreen() {
 
 /* Broker win-rate */
 
+async function loadBrokerMonitor() {
+  const btn = $("#broker-monitor-btn");
+  if (btn) btn.disabled = true;
+  $("#headline").textContent = "正在檢查黃金配對名單裡，哪些特殊據點最近開始買入…";
+  $("#status").textContent = "監控檢查中（只要幾秒）…";
+  try {
+    const resp = await fetch("/api/tw/brokers/monitor", { cache: "no-store" });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || "監控失敗");
+    state.data.brokersMonitor = data;
+    renderBrokerMonitor(data);
+    $("#status").textContent = `監控更新：${data.generated_at}`;
+  } catch (err) {
+    $("#status").textContent = `監控失敗：${err.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderBrokerMonitor(data) {
+  if (!data.pairs || !data.pairs.length) {
+    $("#headline").textContent = "黃金配對名單尚未建立，請先執行 discover_brokers.py 或點「即時掃描熱門中型股」。";
+    $("#broker-stats").replaceChildren();
+    $("#broker-table").replaceChildren();
+    return;
+  }
+  $("#headline").textContent = `黃金配對監控（已累積掃描 ${data.scanned_stocks} 檔中型股，追蹤 ${data.total_pairs} 組配對）：目前有 ${data.active_count} 組「開始買入／大買進場」。`;
+  $("#broker-stats").replaceChildren(
+    stat("累積已掃", `${data.scanned_stocks} 檔`),
+    stat("黃金配對", `${data.total_pairs} 組`),
+    stat("開始買入", `${data.active_count} 組`),
+    stat("名單更新", data.list_updated_at ? data.list_updated_at.slice(0, 10) : "—")
+  );
+  $("#broker-table").replaceChildren(
+    table(
+      [
+        { label: "狀態", tone: (r) => (r.signal_rank >= 2 ? 1 : r.signal_rank === 1 ? 0 : -1), render: (r) => r.signal },
+        { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.sector}`, r.code, { broker: r.broker, b: r.b, bhid: r.bhid }) },
+        { label: "特殊分點", render: (r) => r.broker },
+        { label: "最新1日", num: true, tone: (r) => r.recent_1d, render: (r) => `${r.recent_1d > 0 ? "+" : ""}${r.recent_1d.toLocaleString("zh-Hant")} 張` },
+        { label: "近3日淨買", num: true, tone: (r) => r.recent_3d, render: (r) => `${r.recent_3d > 0 ? "+" : ""}${r.recent_3d.toLocaleString("zh-Hant")} 張` },
+        { label: "大買門檻", num: true, render: (r) => (r.big_thresh3 == null ? "—" : `≥${r.big_thresh3} 張`) },
+        { label: "歷史3日勝率*", num: true, tone: (r) => (r.big_exwin3 || 50) - 50, render: (r) => `${r.big_exwin3}% (${r.big_n3}次)` },
+        { label: "彈後續漲*", num: true, tone: (r) => (r.cont_given3 || 50) - 50, render: (r) => `${r.cont_given3}%` },
+        { label: "專屬優勢*", num: true, tone: (r) => r.specificity || 0, render: (r) => (r.specificity == null ? "—" : `+${r.specificity}pp`) },
+      ],
+      data.pairs
+    )
+  );
+}
+
 async function loadBrokerScan() {
   const btn = $("#broker-scan-btn");
   btn.disabled = true;
@@ -504,7 +644,7 @@ function renderBrokerScan(data) {
   $("#broker-table").replaceChildren(
     table(
       [
-        { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.sector}`, r.code) },
+        { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.sector}`, r.code, { broker: r.broker, b: r.b, bhid: r.bhid }) },
         { label: "高勝率分點", render: (r) => r.broker },
         { label: "股價", num: true, render: (r) => r.price.toLocaleString("zh-Hant") },
         { label: "漲跌", num: true, tone: (r) => r.change_pct, render: (r) => signed(r.change_pct, 2, "%") },
@@ -673,9 +813,10 @@ function show(view) {
   for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.view === view);
   for (const name of ["tw", "us", "screen", "brokers", "watch"]) $(`#view-${name}`).hidden = name !== view;
   if (view === "brokers") {
-    if (state.data.brokersScan) renderBrokerScan(state.data.brokersScan);
+    if (state.data.brokersMonitor) renderBrokerMonitor(state.data.brokersMonitor);
+    else if (state.data.brokersScan) renderBrokerScan(state.data.brokersScan);
     else if (state.data.brokersSingle) renderBrokerSingle(state.data.brokersSingle);
-    else loadBrokerScan();
+    else loadBrokerMonitor();
     renderLive();
     return;
   }
@@ -710,7 +851,10 @@ $("#watch-add-btn").addEventListener("click", addWatchFromInput);
 $("#watch-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter") addWatchFromInput();
 });
+$("#broker-monitor-btn").addEventListener("click", loadBrokerMonitor);
 $("#broker-scan-btn").addEventListener("click", loadBrokerScan);
+$("#chart-close").addEventListener("click", () => { $("#chart-modal").hidden = true; });
+$("#chart-modal").addEventListener("click", (e) => { if (e.target.id === "chart-modal") $("#chart-modal").hidden = true; });
 $("#broker-btn").addEventListener("click", () => loadBrokerSingle());
 $("#broker-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter") loadBrokerSingle();

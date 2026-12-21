@@ -81,7 +81,8 @@
 
     <section id="view-brokers" class="view" hidden>
       <div class="watch-add">
-        <button id="broker-scan-btn" type="button">自動掃描：高勝率分點正在買的股票</button>
+        <button id="broker-monitor-btn" type="button">監控黃金配對（誰開始買了）</button>
+        <button id="broker-scan-btn" type="button">即時掃描熱門中型股</button>
         <input id="broker-input" type="text" value="2330" placeholder="或輸入單一股票代號（例：2330）" autocomplete="off">
         <button id="broker-btn" type="button">查單檔</button>
       </div>
@@ -107,6 +108,19 @@
   </main>
 
   <p id="status" class="status"></p>
+  <div id="chart-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <strong id="chart-title">股價走勢圖</strong>
+          <div id="chart-sub" class="muted"></div>
+        </div>
+        <button id="chart-close" type="button">關閉</button>
+      </div>
+      <div class="stats" id="chart-stats"></div>
+      <div id="chart-body" class="chart-body"></div>
+    </div>
+  </div>
   <script src="/app.js"></script>
 </body>
 </html>
