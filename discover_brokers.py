@@ -82,7 +82,9 @@ def _export_special_pairs(prog: dict) -> list[dict]:
                 and b.get("dormant_buy_days", 999) <= 220
                 and b.get("dormant_thresh", 0) >= 10
                 and ev_win >= 65.0
-                and (ev_avg or 0) >= 1.5
+                and (ev_avg or 0) >= 2.5
+                and (b.get("dormant_buy_total") is None or b.get("dormant_buy_total", 0) >= 1000)
+                and (b.get("dormant_max_buy") is None or b.get("dormant_max_buy", 0) >= 100)
                 and (cont is not None and cont >= 60.0)
             ):
                 others = [w for c, w in broker_pool.get(b["name"], []) if c != code]
@@ -111,6 +113,9 @@ def _export_special_pairs(prog: dict) -> list[dict]:
                     "avg_gap": b.get("dormant_avg_gap"),
                     "last_buy_date": b.get("dormant_last_date"),
                     "quiet_now": b.get("dormant_quiet_now"),
+                    "buy_total_5y": b.get("dormant_buy_total"),
+                    "max_buy_5y": b.get("dormant_max_buy"),
+                    "total_net_5y": b.get("dormant_total_net"),
                     "other_avg": other_avg,
                     "specificity": specificity,
                 })

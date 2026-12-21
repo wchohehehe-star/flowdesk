@@ -11,7 +11,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from statistics import mean
+from statistics import mean, median
 
 from common import CACHE, NETWORK_ERRORS, TW_TZ, USER_AGENT, fetch_json, parse_number
 
@@ -374,6 +374,11 @@ def _eval_dormant(broker: dict, history: list[dict], bars: list[dict], idx_by_da
         "dormant_weak_exwin3": _wr([e for _, e, _, _, _ in weak]),
         "dormant_last_date": bars[last_buy_idx]["date"] if last_buy_idx is not None else "",
         "dormant_quiet_now": (len(bars) - 1 - last_buy_idx) if last_buy_idx is not None else len(bars),
+        "dormant_buy_total": sum(pos_nets),
+        "dormant_sell_total": sum(r["net"] for r in rows if r["net"] < 0),
+        "dormant_total_net": sum(r["net"] for r in rows),
+        "dormant_max_buy": max(pos_nets) if pos_nets else 0,
+        "dormant_event_med": median([n for n, _, _, _, _ in events]) if events else None,
     }
 
 

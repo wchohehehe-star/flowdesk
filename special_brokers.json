@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-22 01:31:52",
+  "generated_at": "2026-12-22 01:35:14",
   "scanned_stocks": 115,
   "pairs": [
     {
@@ -23,32 +23,11 @@
       "avg_gap": 107.8,
       "last_buy_date": "2026/12/17",
       "quiet_now": 1,
+      "buy_total_5y": null,
+      "max_buy_5y": null,
+      "total_net_5y": null,
       "other_avg": 39.9,
       "specificity": 40.1
-    },
-    {
-      "code": "6221",
-      "name": "晉泰",
-      "sector": "資訊服務",
-      "broker": "台灣企銀-北高雄",
-      "b": "0031003100310046",
-      "bhid": "1110",
-      "type": "dormant",
-      "big_thresh3": 12,
-      "big_n3": 6,
-      "big_exwin3": 100.0,
-      "big_exwavg3": 1.7,
-      "fast3": 33.3,
-      "cont_given3": 83.3,
-      "cont_rate": 83.3,
-      "weak_big_exwin3": 100.0,
-      "weak_big_n3": 3,
-      "buy_days_5y": 53,
-      "avg_gap": 78.5,
-      "last_buy_date": "2026/12/18",
-      "quiet_now": 0,
-      "other_avg": 60.0,
-      "specificity": 40.0
     },
     {
       "code": "2645",
@@ -71,6 +50,9 @@
       "avg_gap": 29.8,
       "last_buy_date": "2026/12/18",
       "quiet_now": 0,
+      "buy_total_5y": null,
+      "max_buy_5y": null,
+      "total_net_5y": null,
       "other_avg": 35.5,
       "specificity": 39.5
     },
@@ -95,6 +77,9 @@
       "avg_gap": 43.2,
       "last_buy_date": "2026/12/01",
       "quiet_now": 13,
+      "buy_total_5y": null,
+      "max_buy_5y": null,
+      "total_net_5y": null,
       "other_avg": 40.2,
       "specificity": 34.8
     },
@@ -119,6 +104,9 @@
       "avg_gap": 47.5,
       "last_buy_date": "2026/07/21",
       "quiet_now": 104,
+      "buy_total_5y": null,
+      "max_buy_5y": null,
+      "total_net_5y": null,
       "other_avg": 58.3,
       "specificity": 16.7
     },
@@ -143,6 +131,9 @@
       "avg_gap": 35.5,
       "last_buy_date": "2026/12/17",
       "quiet_now": 1,
+      "buy_total_5y": null,
+      "max_buy_5y": null,
+      "total_net_5y": null,
       "other_avg": 68.8,
       "specificity": 6.2
     }
