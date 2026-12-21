@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1c1915">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>flowdesk 資金流向</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <div>
+      <p class="eyebrow">台股 · 美股 · 只讀公開行情</p>
+      <h1>資金流向</h1>
+      <p id="headline" class="lede">讀取中。</p>
+    </div>
+    <div class="actions">
+      <span id="live" class="live" hidden></span>
+      <a class="logout" href="/logout">登出</a>
+      <button id="refresh" type="button">重新整理</button>
+    </div>
+  </header>
+
+  <nav class="tabs" aria-label="市場">
+    <button type="button" class="tab active" data-view="tw">台股族群</button>
+    <button type="button" class="tab" data-view="us">美股族群</button>
+    <button type="button" class="tab" data-view="screen">台股法人名單</button>
+  </nav>
+
+  <p class="notice">用公開成交資料看錢往哪個族群移動，再從族群裡挑量價配合的股票。這是研究篩選，不是買賣建議，也不預測報酬。</p>
+
+  <main>
+    <section id="view-tw" class="view">
+      <div class="stats" id="tw-stats"></div>
+      <p class="explain">格子大小是成交金額占比。紅色代表這個族群今天分到的成交金額比重比上一交易日多（資金移入），綠色代表變少（資金移出）。點格子看族群裡的股票。</p>
+      <div class="map" id="tw-map"></div>
+      <div class="flows">
+        <div class="flow-box"><h2>資金移入</h2><ol id="tw-in"></ol></div>
+        <div class="flow-box"><h2>資金移出</h2><ol id="tw-out"></ol></div>
+      </div>
+      <div class="detail" id="tw-detail"></div>
+      <ul class="notes" id="tw-notes"></ul>
+    </section>
+
+    <section id="view-us" class="view" hidden>
+      <div class="stats" id="us-stats"></div>
+      <div class="windows" id="us-windows">
+        <span>資金流期間</span>
+        <button type="button" class="chip" data-window="1">1 日</button>
+        <button type="button" class="chip active" data-window="5">5 日</button>
+        <button type="button" class="chip" data-window="20">20 日</button>
+      </div>
+      <p class="explain">用 12 個產業 ETF 代表族群。資金流強度看每天收盤落在高低區間的哪裡、再用成交金額加權：收在高檔的量多就是買盤主導（紅），收在低檔的量多就是賣壓主導（綠）。</p>
+      <div class="map" id="us-map"></div>
+      <div class="flows">
+        <div class="flow-box"><h2>資金流入</h2><ol id="us-in"></ol></div>
+        <div class="flow-box"><h2>資金流出</h2><ol id="us-out"></ol></div>
+      </div>
+      <div class="detail" id="us-detail"></div>
+      <ul class="notes" id="us-notes"></ul>
+    </section>
+
+    <section id="view-screen" class="view" hidden>
+      <div class="stats" id="screen-stats"></div>
+      <p class="explain" id="screen-rules"></p>
+      <div class="subtabs">
+        <button type="button" class="chip active" data-list="suitable">觀察名單</button>
+        <button type="button" class="chip" data-list="hot">成交金額最多</button>
+        <button type="button" class="chip" data-list="caution">法人買超但股價下跌</button>
+      </div>
+      <div class="table-wrap" id="screen-table"></div>
+    </section>
+  </main>
+
+  <p id="status" class="status"></p>
+  <script src="/app.js"></script>
+</body>
+</html>

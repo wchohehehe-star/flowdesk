@@ -1,0 +1,250 @@
+"""flowdesk: local Taiwan and US sector money-flow dashboard."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import json
+import os
+import threading
+import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from tw_screen import get_report
+from tw_sectors import get_tw_sectors
+from us_sectors import get_us_sectors
+
+HOST = os.environ.get("FLOWDESK_HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT") or os.environ.get("FLOWDESK_PORT", "8765"))
+PASSWORD = os.environ.get("FLOWDESK_PASSWORD", "")
+AUTH_TOKEN = hmac.new(PASSWORD.encode(), b"flowdesk-login-v1", hashlib.sha256).hexdigest() if PASSWORD else ""
+COOKIE_NAME = "flowdesk_auth"
+STATIC = (Path(__file__).resolve().parent / "static").resolve()
+EXTRA_HOSTS = {h.strip().lower() for h in os.environ.get("FLOWDESK_ALLOWED_HOSTS", "").split(",") if h.strip()}
+
+ROUTES = {
+    "/api/flow": get_report,
+    "/api/tw/sectors": get_tw_sectors,
+    "/api/us/sectors": get_us_sectors,
+}
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".webmanifest": "application/manifest+json",
+    ".svg": "image/svg+xml",
+}
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+def host_allowed(header: str | None) -> bool:
+    """Blocks DNS-rebinding: only localhost, this machine's Tailscale name, or names listed in FLOWDESK_ALLOWED_HOSTS."""
+    host = (header or "").strip().lower()
+    if host.startswith("["):
+        host = host.split("]")[0] + "]"
+    else:
+        host = host.split(":")[0]
+    return (
+        host in {"127.0.0.1", "localhost", "[::1]"}
+        or host.endswith(".ts.net")
+        or host.endswith(".onrender.com")
+        or host in EXTRA_HOSTS
+    )
+
+
+def safe_next(value: str | None) -> str:
+    text = (value or "/").strip()
+    if text.startswith("/") and not text.startswith("//") and "\\" not in text and all(ord(c) >= 32 for c in text):
+        return text
+    return "/"
+
+
+def login_page(error: bool, next_url: str) -> bytes:
+    message = '<p class="up">密碼不正確，請再試一次。</p>' if error else ""
+    page = f"""<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>flowdesk 登入</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top"><div>
+    <p class="eyebrow">flowdesk 資金流向</p>
+    <h1>登入</h1>
+    <p class="lede">輸入密碼後就可以看台股與美股族群資金流向。</p>
+  </div></header>
+  <main>
+    <section class="detail">
+      {message}
+      <form method="post" action="/login">
+        <input type="hidden" name="next" value="{html.escape(next_url, quote=True)}">
+        <label for="password">密碼</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+        <p><button type="submit">登入</button></p>
+      </form>
+    </section>
+  </main>
+</body>
+</html>"""
+    return page.encode("utf-8")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "flowdesk"
+    sys_version = ""
+
+    def send_body(self, status: int, body: bytes, content_type: str, extra_headers: dict | None = None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in SECURITY_HEADERS.items():
+            self.send_header(name, value)
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def send_json(self, status: int, payload: dict):
+        self.send_body(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+    def send_redirect(self, location: str, extra_headers: dict | None = None):
+        self.send_body(303, b"", "text/plain; charset=utf-8", {"Location": location, **(extra_headers or {})})
+
+    def cookie_secure(self) -> bool:
+        return os.environ.get("FLOWDESK_COOKIE_SECURE") == "1" or self.headers.get("X-Forwarded-Proto") == "https"
+
+    def auth_cookie(self, value: str) -> str:
+        parts = [f"{COOKIE_NAME}={value}", "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=2592000"]
+        if self.cookie_secure():
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    def authorized(self) -> bool:
+        if not PASSWORD:
+            return True
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == COOKIE_NAME:
+                return hmac.compare_digest(value, AUTH_TOKEN)
+        return False
+
+    def check_auth(self, path: str) -> bool:
+        if not PASSWORD or self.authorized() or path in {"/login", "/style.css", "/healthz"}:
+            return True
+        if path.startswith("/api/"):
+            self.send_json(401, {"error": "請先登入"})
+        else:
+            target = urllib.parse.quote(self.path, safe="/?=&%")
+            self.send_redirect(f"/login?next={urllib.parse.quote(target, safe='')}")
+        return False
+
+    def do_GET(self):
+        if not host_allowed(self.headers.get("Host")):
+            self.send_body(403, "不允許的主機名稱".encode("utf-8"), "text/plain; charset=utf-8")
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        if path == "/logout":
+            expired = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+            self.send_redirect("/login" if PASSWORD else "/", {"Set-Cookie": expired})
+            return
+        if not self.check_auth(path):
+            return
+        if path == "/healthz":
+            self.send_json(200, {"ok": True})
+            return
+        if path == "/login":
+            if not PASSWORD or self.authorized():
+                query = urllib.parse.parse_qs(parsed.query)
+                self.send_redirect(safe_next((query.get("next") or ["/"])[0]))
+                return
+            query = urllib.parse.parse_qs(parsed.query)
+            error = (query.get("error") or [""])[0] == "1"
+            next_url = safe_next((query.get("next") or ["/"])[0])
+            self.send_body(200, login_page(error, next_url), "text/html; charset=utf-8")
+            return
+        builder = ROUTES.get(path)
+        if builder:
+            try:
+                self.send_json(200, builder())
+            except Exception as exc:
+                self.send_json(502, {"error": str(exc)})
+            return
+        if path == "/":
+            path = "/index.html"
+        file_path = (STATIC / path.lstrip("/")).resolve()
+        if not file_path.is_relative_to(STATIC) or not file_path.is_file():
+            self.send_body(404, b"not found", "text/plain; charset=utf-8")
+            return
+        content_type = CONTENT_TYPES.get(file_path.suffix, "application/octet-stream")
+        self.send_body(200, file_path.read_bytes(), content_type)
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        if not host_allowed(self.headers.get("Host")):
+            self.send_body(403, "不允許的主機名稱".encode("utf-8"), "text/plain; charset=utf-8")
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/logout":
+            expired = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+            self.send_redirect("/login" if PASSWORD else "/", {"Set-Cookie": expired})
+            return
+        if path != "/login" or not PASSWORD:
+            self.send_json(404, {"error": "not found"})
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 4096:
+            self.send_body(400, "bad request".encode("utf-8"), "text/plain; charset=utf-8")
+            return
+        form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+        next_url = safe_next((form.get("next") or ["/"])[0])
+        submitted = (form.get("password") or [""])[0]
+        if hmac.compare_digest(submitted, PASSWORD):
+            self.send_redirect(next_url, {"Set-Cookie": self.auth_cookie(AUTH_TOKEN)})
+        else:
+            self.send_redirect(f"/login?error=1&next={urllib.parse.quote(next_url, safe='')}")
+
+    def log_message(self, fmt, *args):
+        print("[%s] %s" % (self.log_date_time_string(), fmt % args))
+
+
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+
+
+def main():
+    url = f"http://{HOST}:{PORT}"
+    open_browser = os.environ.get("FLOWDESK_NO_BROWSER") != "1" and HOST in {"127.0.0.1", "localhost"}
+    try:
+        server = Server((HOST, PORT), Handler)
+    except OSError:
+        print(f"flowdesk 已經在 {url} 執行，直接開啟。")
+        if open_browser:
+            webbrowser.open(url)
+        return
+    mode = "已啟用密碼登入" if PASSWORD else "本機模式（不需密碼）"
+    print(f"flowdesk 在 {url}（{mode}）")
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止")
+
+
+if __name__ == "__main__":
+    main()

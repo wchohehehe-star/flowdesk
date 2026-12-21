@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: flowdesk
+    runtime: python
+    region: singapore
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python app.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: FLOWDESK_HOST
+        value: 0.0.0.0
+      - key: FLOWDESK_PASSWORD
+        sync: false

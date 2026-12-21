@@ -1,0 +1,351 @@
+"""Official TWSE / TPEx data loaders."""
+
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, timedelta
+
+from common import NETWORK_ERRORS, TW_TZ, fetch_json, parse_number
+
+COMMON_CODE = re.compile(r"^[1-9]\d{3}$")
+MIS_URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&delay=0&ex_ch="
+MIS_BATCH = 150
+
+INDUSTRY_NAMES = {
+    "01": "水泥", "02": "食品", "03": "塑膠", "04": "紡織纖維", "05": "電機機械",
+    "06": "電器電纜", "08": "玻璃陶瓷", "09": "造紙", "10": "鋼鐵", "11": "橡膠",
+    "12": "汽車", "14": "建材營造", "15": "航運", "16": "觀光餐旅", "17": "金融保險",
+    "18": "貿易百貨", "19": "綜合", "20": "其他", "21": "化學", "22": "生技醫療",
+    "23": "油電燃氣", "24": "半導體", "25": "電腦及週邊", "26": "光電", "27": "通信網路",
+    "28": "電子零組件", "29": "電子通路", "30": "資訊服務", "31": "其他電子", "32": "文化創意",
+    "33": "農業科技", "34": "電子商務", "35": "綠能環保", "36": "數位雲端", "37": "運動休閒",
+    "38": "居家生活", "80": "管理股票", "91": "存託憑證",
+}
+EXCLUDED_INDUSTRIES = {"管理股票", "存託憑證"}
+
+
+def signed_change(sign_cell, diff_cell) -> float:
+    amount = abs(parse_number(diff_cell))
+    sign = str(sign_cell or "")
+    if "-" in sign or "green" in sign:
+        return -amount
+    if "+" in sign or "red" in sign:
+        return amount
+    return parse_number(diff_cell)
+
+
+def roc_to_iso(roc: str) -> str:
+    text = roc.strip().replace("/", "")
+    year = int(text[:3]) + 1911
+    return f"{year:04d}-{text[3:5]}-{text[5:7]}"
+
+
+def compact_to_iso(text: str) -> str:
+    text = str(text or "").strip()
+    if len(text) == 8 and text.isdigit():
+        return f"{text[:4]}-{text[4:6]}-{text[6:]}"
+    return text
+
+
+def iso_to_roc_slash(day: date) -> str:
+    return f"{day.year - 1911}/{day.month:02d}/{day.day:02d}"
+
+
+def iso_compact(day: date) -> str:
+    return day.strftime("%Y%m%d")
+
+
+def recent_days(count: int = 12, start: date | None = None) -> list[date]:
+    day = start or datetime.now(TW_TZ).date()
+    days = []
+    while len(days) < count:
+        days.append(day)
+        day -= timedelta(days=1)
+    return days
+
+
+def industry_name(code) -> str:
+    text = str(code or "").strip()
+    if text.isdigit():
+        text = text.zfill(2)
+    return INDUSTRY_NAMES.get(text, f"其他（{text or '未分類'}）")
+
+
+def find_quote_table(payload: dict) -> dict:
+    for table in payload.get("tables") or []:
+        fields = table.get("fields") or []
+        if {"證券代號", "成交金額", "收盤價"}.issubset(fields):
+            return table
+    raise RuntimeError("證交所回應裡沒有收盤行情")
+
+
+def load_listed(day: date) -> tuple[str, list[dict]]:
+    url = (
+        "https://www.twse.com.tw/exchangeReport/MI_INDEX"
+        f"?response=json&date={iso_compact(day)}&type=ALLBUT0999"
+    )
+    payload = fetch_json(url)
+    if payload.get("stat") != "OK":
+        raise RuntimeError(payload.get("stat") or "上市行情尚未公布")
+    table = find_quote_table(payload)
+    fields = table["fields"]
+    rows = []
+    for raw in table.get("data") or []:
+        item = dict(zip(fields, raw))
+        code = str(item.get("證券代號", "")).strip()
+        close = parse_number(item.get("收盤價"))
+        trade_value = parse_number(item.get("成交金額"))
+        if not COMMON_CODE.match(code) or close <= 0 or trade_value <= 0:
+            continue
+        change = signed_change(item.get("漲跌(+/-)"), item.get("漲跌價差"))
+        previous = close - change
+        change_pct = (change / previous * 100) if previous else 0.0
+        rows.append(
+            {
+                "code": code,
+                "name": str(item.get("證券名稱", "")).strip(),
+                "market": "上市",
+                "close": close,
+                "change_pct": change_pct,
+                "trade_value": trade_value,
+            }
+        )
+    return compact_to_iso(payload.get("date") or iso_compact(day)), rows
+
+
+def load_otc() -> tuple[str, list[dict]]:
+    payload = fetch_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes")
+    if not payload:
+        raise RuntimeError("櫃買行情是空的")
+    quote_date = roc_to_iso(str(payload[0].get("Date", "")))
+    rows = []
+    for item in payload:
+        code = str(item.get("SecuritiesCompanyCode", "")).strip()
+        close = parse_number(item.get("Close"))
+        trade_value = parse_number(item.get("TransactionAmount"))
+        if not COMMON_CODE.match(code) or close <= 0 or trade_value <= 0:
+            continue
+        change = parse_number(item.get("Change"))
+        previous = close - change
+        change_pct = (change / previous * 100) if previous else 0.0
+        rows.append(
+            {
+                "code": code,
+                "name": str(item.get("CompanyName", "")).strip(),
+                "market": "上櫃",
+                "close": close,
+                "change_pct": change_pct,
+                "trade_value": trade_value,
+            }
+        )
+    return quote_date, rows
+
+
+def load_otc_values(day: date) -> tuple[str, dict[str, float]]:
+    """OTC per-stock trade value for one past day (slow endpoint, about 15 seconds)."""
+    url = (
+        "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes"
+        f"?date={day.year:04d}%2F{day.month:02d}%2F{day.day:02d}&response=json"
+    )
+    payload = fetch_json(url, timeout=40)
+    table = (payload.get("tables") or [{}])[0]
+    fields = table.get("fields") or []
+    if "代號" not in fields or "成交金額(元)" not in fields:
+        raise RuntimeError("櫃買回應裡沒有成交金額")
+    code_at, value_at = fields.index("代號"), fields.index("成交金額(元)")
+    values = {}
+    for raw in table.get("data") or []:
+        code = str(raw[code_at]).strip()
+        value = parse_number(raw[value_at])
+        if COMMON_CODE.match(code) and value > 0:
+            values[code] = value
+    if not values or not table.get("date"):
+        raise RuntimeError("櫃買這天沒有資料")
+    return roc_to_iso(str(table["date"])), values
+
+
+def load_listed_institutions(day: date) -> tuple[str, dict[str, dict]]:
+    url = (
+        "https://www.twse.com.tw/fund/T86"
+        f"?response=json&date={iso_compact(day)}&selectType=ALLBUT0999"
+    )
+    payload = fetch_json(url)
+    if payload.get("stat") != "OK":
+        raise RuntimeError(payload.get("stat") or "上市法人尚未公布")
+    found = {}
+    for raw in payload.get("data") or []:
+        code = str(raw[0]).strip()
+        found[code] = {
+            "foreign_shares": parse_number(raw[4]) + parse_number(raw[7]),
+            "trust_shares": parse_number(raw[10]),
+            "dealer_shares": parse_number(raw[11]),
+            "inst_shares": parse_number(raw[18]),
+        }
+    return compact_to_iso(payload.get("date")), found
+
+
+def load_otc_institutions(day: date) -> tuple[str, dict[str, dict]]:
+    url = (
+        "https://www.tpex.org.tw/web/stock/3insti/daily_trade/3itrade_hedge_result.php"
+        f"?l=zh-tw&o=json&se=EW&t=D&d={iso_to_roc_slash(day)}"
+    )
+    payload = fetch_json(url)
+    table = (payload.get("tables") or [{}])[0]
+    found = {}
+    for raw in table.get("data") or []:
+        if len(raw) < 24:
+            continue
+        code = str(raw[0]).strip()
+        found[code] = {
+            "foreign_shares": parse_number(raw[10]),
+            "trust_shares": parse_number(raw[13]),
+            "dealer_shares": parse_number(raw[22]),
+            "inst_shares": parse_number(raw[23]),
+        }
+    inst_date = roc_to_iso(str(table.get("date") or payload.get("date") or iso_to_roc_slash(day)))
+    return inst_date, found
+
+
+def load_institutions(day_iso: str) -> tuple[dict[str, dict], list[str]]:
+    """Listed and OTC institutional flows for one day; whatever is published so far."""
+    day = date.fromisoformat(day_iso)
+    found: dict[str, dict] = {}
+    notes = []
+    for label, loader in (("上市", load_listed_institutions), ("上櫃", load_otc_institutions)):
+        try:
+            inst_date, flows = loader(day)
+            if inst_date == day_iso:
+                found.update(flows)
+            else:
+                notes.append(f"{label}法人資料尚未公布")
+        except NETWORK_ERRORS as exc:
+            notes.append(f"{label}法人資料暫時讀不到（{exc}）")
+    return found, notes
+
+
+def load_companies() -> tuple[dict[str, dict], list[str]]:
+    """Common stock code -> name, industry and exchange channel."""
+    found: dict[str, dict] = {}
+    notes = []
+    try:
+        for item in fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap03_L"):
+            code = str(item.get("公司代號", "")).strip()
+            if COMMON_CODE.match(code):
+                found[code] = {
+                    "name": str(item.get("公司簡稱", "")).strip() or code,
+                    "industry": industry_name(item.get("產業別")),
+                    "ex": "tse",
+                    "market": "上市",
+                }
+    except NETWORK_ERRORS as exc:
+        notes.append(f"上市公司產業別讀不到（{exc}）")
+    try:
+        for item in fetch_json("https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O", timeout=25):
+            code = str(item.get("SecuritiesCompanyCode", "")).strip()
+            if COMMON_CODE.match(code) and code not in found:
+                found[code] = {
+                    "name": str(item.get("CompanyAbbreviation", "")).strip() or code,
+                    "industry": industry_name(item.get("SecuritiesIndustryCode")),
+                    "ex": "otc",
+                    "market": "上櫃",
+                }
+    except NETWORK_ERRORS as exc:
+        notes.append(f"上櫃公司產業別讀不到，這次只看上市（{exc}）")
+    if not found:
+        raise RuntimeError("讀不到公司產業別。" + " ".join(notes))
+    return found, notes
+
+
+def _mis_price(item: dict) -> float:
+    price = parse_number(item.get("z"))
+    if price > 0:
+        return price
+    for key in ("b", "a"):
+        price = parse_number(str(item.get(key) or "").split("_")[0])
+        if price > 0:
+            return price
+    return parse_number(item.get("y"))
+
+
+def load_live_quotes(companies: dict[str, dict]) -> tuple[dict[str, dict], str, str, list[str]]:
+    """TWSE MIS snapshot (about 20 seconds delayed) for every company given."""
+    channels = [f"{info['ex']}_{code}.tw" for code, info in companies.items()]
+    quotes: dict[str, dict] = {}
+    stamp = ("", "")
+    failed = 0
+    for start in range(0, len(channels), MIS_BATCH):
+        try:
+            payload = fetch_json(MIS_URL + "|".join(channels[start : start + MIS_BATCH]), timeout=20)
+        except NETWORK_ERRORS:
+            failed += 1
+            continue
+        for item in payload.get("msgArray") or []:
+            code = str(item.get("c", "")).strip()
+            prev = parse_number(item.get("y"))
+            price = _mis_price(item)
+            if code not in companies or price <= 0 or prev <= 0:
+                continue
+            high = parse_number(item.get("h")) or price
+            low = parse_number(item.get("l")) or price
+            quotes[code] = {
+                "price": price,
+                "prev": prev,
+                "high": max(high, price),
+                "low": min(low, price),
+                "value": parse_number(item.get("v")) * 1000 * price,
+            }
+            stamp = max(stamp, (str(item.get("d") or ""), str(item.get("t") or "")))
+    if not quotes:
+        raise RuntimeError("證交所即時行情讀不到")
+    notes = [f"有 {failed} 批即時行情沒讀到，名單可能少一些股票"] if failed else []
+    return quotes, compact_to_iso(stamp[0]), stamp[1], notes
+
+
+def load_baseline(before_iso: str) -> tuple[dict[str, float], str | None, list[str]]:
+    """Per-stock trade value of the last session before `before_iso`."""
+    values: dict[str, float] = {}
+    notes = []
+    base_date = None
+    try:
+        rows = fetch_json("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL")
+        listed_date = roc_to_iso(str(rows[0].get("Date", ""))) if rows else ""
+        if listed_date and listed_date < before_iso:
+            base_date = listed_date
+            for row in rows:
+                code = str(row.get("Code", "")).strip()
+                value = parse_number(row.get("TradeValue"))
+                if COMMON_CODE.match(code) and value > 0:
+                    values[code] = value
+    except NETWORK_ERRORS as exc:
+        notes.append(f"上市前一日資料（開放平台）讀不到：{exc}")
+    if base_date is None:
+        start = date.fromisoformat(before_iso) - timedelta(days=1)
+        for day in recent_days(8, start):
+            try:
+                base_date, rows = load_listed(day)
+                values = {row["code"]: row["trade_value"] for row in rows}
+                break
+            except NETWORK_ERRORS:
+                continue
+    if base_date is None:
+        notes.append("讀不到前一交易日成交資料，無法比較族群資金比重變化")
+        return {}, None, notes
+    otc_values = None
+    try:
+        otc_date, otc_rows = load_otc()
+        if otc_date == base_date:
+            otc_values = {row["code"]: row["trade_value"] for row in otc_rows}
+    except NETWORK_ERRORS:
+        pass
+    if otc_values is None:
+        try:
+            otc_date, by_day = load_otc_values(date.fromisoformat(base_date))
+            if otc_date == base_date:
+                otc_values = by_day
+        except NETWORK_ERRORS:
+            pass
+    if otc_values is None:
+        notes.append("櫃買中心暫時沒有回應，族群比重變化只用上市股票計算")
+    else:
+        values.update(otc_values)
+    return values, base_date, notes

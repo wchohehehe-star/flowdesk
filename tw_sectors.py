@@ -1,0 +1,180 @@
+"""Taiwan sector money flow: where today's trading value is moving, sector by sector."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from common import CACHE, TW_TZ
+from tw_data import EXCLUDED_INDUSTRIES, load_baseline, load_companies, load_institutions, load_live_quotes
+
+LIVE_TTL = 45
+SESSION_OPEN_MINUTE = 9 * 60
+SESSION_MINUTES = 270
+SHIFT_THRESHOLD = 0.2
+PICK_MIN_VALUE = 50_000_000
+PICK_MIN_GAIN = 0.5
+PICK_MAX_GAIN = 8.5
+PICK_MIN_PRESSURE = 0.2
+STOCKS_PER_SECTOR = 25
+
+
+def session_state(quote_date: str, quote_time: str) -> tuple[float, bool]:
+    """Fraction of the session elapsed, and whether the market is trading now."""
+    now = datetime.now(TW_TZ)
+    if quote_date != now.date().isoformat():
+        return 1.0, False
+    try:
+        hour, minute = (int(part) for part in quote_time.split(":")[:2])
+        minutes = hour * 60 + minute - SESSION_OPEN_MINUTE
+    except ValueError:
+        minutes = now.hour * 60 + now.minute - SESSION_OPEN_MINUTE
+    progress = min(max(minutes / SESSION_MINUTES, 0.02), 1.0)
+    now_minutes = now.hour * 60 + now.minute - SESSION_OPEN_MINUTE
+    live = now.weekday() < 5 and 0 <= now_minutes <= SESSION_MINUTES + 5
+    return progress, live
+
+
+def close_location(high: float, low: float, price: float) -> float:
+    """-1 when the price sits at the day's low, +1 at the high (buy pressure proxy)."""
+    if high <= low:
+        return 0.0
+    return ((price - low) - (high - price)) / (high - low)
+
+
+def pick_reasons(stock: dict) -> list[str]:
+    reasons = [f"漲 {stock['change_pct']:.2f}%，還沒到漲停附近", f"價位在今日區間偏高（{stock['pressure']:+.0f}）"]
+    if stock["rvol"] is not None:
+        reasons.append(f"成交量能是昨天同時段的 {stock['rvol']:.1f} 倍")
+    if stock["inst_value"]:
+        side = "買超" if stock["inst_value"] > 0 else "賣超"
+        reasons.append(f"三大法人{side} {abs(stock['inst_value']) / 1e8:.2f} 億")
+    return reasons
+
+
+def is_pick(stock: dict) -> bool:
+    return (
+        PICK_MIN_GAIN <= stock["change_pct"] < PICK_MAX_GAIN
+        and stock["value"] >= PICK_MIN_VALUE
+        and stock["pressure"] >= PICK_MIN_PRESSURE * 100
+        and (stock["rvol"] is None or stock["rvol"] >= 1.0)
+        and (stock["inst_value"] is None or stock["inst_value"] >= 0)
+    )
+
+
+def classify(sector: dict) -> str:
+    delta = sector["share_delta"]
+    if delta is not None:
+        if delta >= SHIFT_THRESHOLD and sector["change_pct"] > 0:
+            return "inflow"
+        if delta <= -SHIFT_THRESHOLD and sector["change_pct"] < 0:
+            return "outflow"
+        return "neutral"
+    if sector["change_pct"] > 1 and sector["pressure"] > 20:
+        return "inflow"
+    if sector["change_pct"] < -1 and sector["pressure"] < -20:
+        return "outflow"
+    return "neutral"
+
+
+def build_tw_sectors() -> dict:
+    companies, notes = CACHE.get("tw:companies", 6 * 3600, load_companies)
+    notes = list(notes)
+    quotes, quote_date, quote_time, quote_notes = load_live_quotes(companies)
+    notes += quote_notes
+    baseline, base_date, base_notes = CACHE.get(f"tw:baseline:{quote_date}", 3600, lambda: load_baseline(quote_date))
+    notes += base_notes
+    progress, live = session_state(quote_date, quote_time)
+
+    institutions: dict[str, dict] = {}
+    if not live:
+        institutions, inst_notes = CACHE.get(f"tw:inst:{quote_date}", 600, lambda: load_institutions(quote_date))
+        notes += inst_notes
+
+    groups: dict[str, list[dict]] = {}
+    for code, quote in quotes.items():
+        info = companies[code]
+        if info["industry"] in EXCLUDED_INDUSTRIES or quote["value"] <= 0:
+            continue
+        prev_value = baseline.get(code)
+        flow = institutions.get(code)
+        stock = {
+            "code": code,
+            "name": info["name"],
+            "market": info["market"],
+            "price": round(quote["price"], 2),
+            "change_pct": round((quote["price"] / quote["prev"] - 1) * 100, 2),
+            "value": round(quote["value"]),
+            "prev_value": prev_value,
+            "pressure": round(close_location(quote["high"], quote["low"], quote["price"]) * 100),
+            "rvol": round(quote["value"] / (prev_value * progress), 2) if prev_value else None,
+            "inst_value": round(flow["inst_shares"] * quote["price"]) if flow else None,
+        }
+        groups.setdefault(info["industry"], []).append(stock)
+
+    total_value = sum(stock["value"] for stocks in groups.values() for stock in stocks)
+    comparable_today = sum(s["value"] for stocks in groups.values() for s in stocks if s["prev_value"])
+    comparable_prev = sum(s["prev_value"] for stocks in groups.values() for s in stocks if s["prev_value"])
+    has_baseline = comparable_today > 0 and comparable_prev > 0
+
+    sectors = []
+    for name, stocks in groups.items():
+        value = sum(s["value"] for s in stocks)
+        if value <= 0:
+            continue
+        today_cmp = sum(s["value"] for s in stocks if s["prev_value"])
+        prev_cmp = sum(s["prev_value"] for s in stocks if s["prev_value"])
+        share_now = today_cmp / comparable_today * 100 if has_baseline else None
+        share_prev = prev_cmp / comparable_prev * 100 if has_baseline else None
+        inst_values = [s["inst_value"] for s in stocks if s["inst_value"] is not None]
+        stocks.sort(key=lambda s: s["value"], reverse=True)
+        picks = [s for s in stocks if is_pick(s)]
+        picks.sort(key=lambda s: ((s["rvol"] or 1.0) * s["value"]), reverse=True)
+        sector = {
+            "name": name,
+            "count": len(stocks),
+            "value": value,
+            "share": round(value / total_value * 100, 2),
+            "share_now": None if share_now is None else round(share_now, 2),
+            "share_prev": None if share_prev is None else round(share_prev, 2),
+            "share_delta": None if share_now is None else round(share_now - share_prev, 2),
+            "change_pct": round(sum(s["value"] * s["change_pct"] for s in stocks) / value, 2),
+            "pressure": round(sum(s["value"] * s["pressure"] for s in stocks) / value),
+            "rvol": round(today_cmp / (prev_cmp * progress), 2) if prev_cmp else None,
+            "up": sum(1 for s in stocks if s["change_pct"] > 0),
+            "down": sum(1 for s in stocks if s["change_pct"] < 0),
+            "inst_value": sum(inst_values) if inst_values else None,
+            "picks": [dict(s, reasons=pick_reasons(s)) for s in picks[:6]],
+            "stocks": stocks[:STOCKS_PER_SECTOR],
+        }
+        sector["signal"] = classify(sector)
+        sectors.append(sector)
+
+    if has_baseline:
+        sectors.sort(key=lambda s: s["share_delta"], reverse=True)
+    else:
+        sectors.sort(key=lambda s: s["change_pct"] * s["share"], reverse=True)
+    for sector in sectors:
+        for stock in sector["stocks"] + sector["picks"]:
+            stock.pop("prev_value", None)
+
+    all_stocks = [s for stocks in groups.values() for s in stocks]
+    return {
+        "market": "tw",
+        "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "quote_date": quote_date,
+        "quote_time": quote_time,
+        "live": live,
+        "progress": round(progress, 3),
+        "base_date": base_date,
+        "has_baseline": has_baseline,
+        "has_institutions": bool(institutions),
+        "total_value": total_value,
+        "up": sum(1 for s in all_stocks if s["change_pct"] > 0),
+        "down": sum(1 for s in all_stocks if s["change_pct"] < 0),
+        "notes": notes,
+        "sectors": sectors,
+    }
+
+
+def get_tw_sectors() -> dict:
+    return CACHE.get("tw:sectors", LIVE_TTL, build_tw_sectors)

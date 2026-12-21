@@ -1,0 +1,492 @@
+const $ = (selector) => document.querySelector(selector);
+
+const ENDPOINTS = { tw: "/api/tw/sectors", us: "/api/us/sectors", screen: "/api/flow" };
+const AUTO_REFRESH_MS = { tw: 60_000, us: 300_000 };
+const SIGNAL_LABEL = { inflow: "資金移入", outflow: "資金移出", neutral: "持平" };
+
+const state = {
+  view: "tw",
+  data: {},
+  loading: {},
+  selected: { tw: null, us: null },
+  usWindow: 5,
+  screenList: "suitable",
+};
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function money(value) {
+  if (value == null) return "—";
+  const yi = value / 1e8;
+  return `${yi.toFixed(Math.abs(yi) >= 100 ? 0 : 2)} 億`;
+}
+
+function usd(value) {
+  if (value == null) return "—";
+  const b = value / 1e9;
+  if (Math.abs(b) >= 1) return `${b.toFixed(2)}B`;
+  return `${(value / 1e6).toFixed(0)}M`;
+}
+
+function signed(value, digits = 2, suffix = "") {
+  if (value == null) return "—";
+  return `${value > 0 ? "+" : ""}${value.toFixed(digits)}${suffix}`;
+}
+
+function lots(value) {
+  if (value == null) return "—";
+  return `${Math.round(value / 1000).toLocaleString("zh-Hant")} 張`;
+}
+
+function tone(value) {
+  if (value > 0) return "up";
+  if (value < 0) return "down";
+  return "";
+}
+
+function heat(value, scale) {
+  if (value == null || !Number.isFinite(value)) return "rgba(120, 110, 100, 0.12)";
+  const strength = Math.min(Math.abs(value) / scale, 1);
+  const alpha = 0.1 + strength * 0.75;
+  return value >= 0 ? `rgba(196, 44, 44, ${alpha})` : `rgba(30, 128, 80, ${alpha})`;
+}
+
+function stat(label, value, className) {
+  const card = el("div", "stat");
+  card.append(el("span", "", label), el("strong", className || "", value));
+  return card;
+}
+
+function table(columns, rows, onRow) {
+  const wrap = el("div", "table-wrap");
+  const t = el("table");
+  const head = el("tr");
+  for (const col of columns) head.append(el("th", col.num ? "num" : "", col.label));
+  const thead = el("thead");
+  thead.append(head);
+  const body = el("tbody");
+  if (!rows.length) {
+    const tr = el("tr");
+    const td = el("td", "empty", "目前沒有符合的股票。");
+    td.colSpan = columns.length;
+    tr.append(td);
+    body.append(tr);
+  }
+  for (const row of rows) {
+    const tr = el("tr");
+    for (const col of columns) {
+      const td = el("td", [col.num ? "num" : "", col.tone ? tone(col.tone(row)) : ""].join(" ").trim());
+      const content = col.render(row);
+      if (content instanceof Node) td.append(content);
+      else td.textContent = content;
+      tr.append(td);
+    }
+    if (onRow) {
+      tr.classList.add("clickable");
+      tr.addEventListener("click", () => onRow(row));
+    }
+    body.append(tr);
+  }
+  t.append(thead, body);
+  wrap.append(t);
+  return wrap;
+}
+
+function nameCell(name, code) {
+  const box = el("div");
+  box.append(el("div", "name", name), el("div", "code", code));
+  return box;
+}
+
+function reasonList(reasons) {
+  const ul = el("ul", "reasons");
+  for (const reason of reasons) ul.append(el("li", "", reason));
+  return ul;
+}
+
+function renderNotes(target, notes) {
+  target.replaceChildren(...(notes || []).map((note) => el("li", "", note)));
+}
+
+function renderFlowList(target, sectors, describe, onPick) {
+  target.replaceChildren();
+  if (!sectors.length) {
+    target.append(el("li", "muted", "目前沒有明顯的族群。"));
+    return;
+  }
+  for (const sector of sectors) {
+    const li = el("li", "clickable");
+    li.append(el("strong", "", sector.label || sector.name), el("span", "muted", describe(sector)));
+    li.addEventListener("click", () => onPick(sector));
+    target.append(li);
+  }
+}
+
+function renderMap(target, sectors, sizeOf, colorOf, lines, selectedKey, keyOf, onPick) {
+  target.replaceChildren();
+  const ordered = [...sectors].sort((a, b) => sizeOf(b) - sizeOf(a));
+  for (const sector of ordered) {
+    const tile = el("button", "tile");
+    tile.type = "button";
+    const size = Math.max(sizeOf(sector), 0.4);
+    tile.style.flexGrow = String(size);
+    tile.style.flexBasis = `${Math.min(100 + size * 14, 640)}px`;
+    tile.style.background = colorOf(sector);
+    if (keyOf(sector) === selectedKey) tile.classList.add("selected");
+    tile.append(el("strong", "", sector.label || sector.name));
+    for (const line of lines(sector)) tile.append(el("span", "", line));
+    tile.addEventListener("click", () => onPick(sector));
+    target.append(tile);
+  }
+}
+
+function scrollToDetail(id) {
+  $(id).scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+/* Taiwan sectors */
+
+function twDelta(sector) {
+  return sector.share_delta;
+}
+
+function renderTw() {
+  const data = state.data.tw;
+  if (!data) return;
+  const session = data.live ? `盤中 ${data.quote_time}（約 20 秒延遲）` : `${data.quote_date} 收盤`;
+  $("#headline").textContent = data.has_baseline
+    ? `${session}，與 ${data.base_date} 比較各族群分到的成交金額比重。`
+    : `${session}。前一交易日資料暫缺，先用族群加權漲跌排序。`;
+  $("#tw-stats").replaceChildren(
+    stat("行情", session),
+    stat("全市場成交（估）", money(data.total_value)),
+    stat("上漲 / 下跌家數", `${data.up} / ${data.down}`),
+    stat("法人資料", data.has_institutions ? "已併入" : data.live ? "收盤後公布" : "尚未公布")
+  );
+
+  const sectors = data.sectors;
+  const key = state.selected.tw;
+  const pick = (sector) => {
+    state.selected.tw = sector.name;
+    renderTw();
+    scrollToDetail("#tw-detail");
+  };
+  renderMap(
+    $("#tw-map"),
+    sectors.filter((s) => s.share >= 0.15),
+    (s) => s.share,
+    (s) => (data.has_baseline ? heat(twDelta(s), 1.5) : heat(s.change_pct, 3)),
+    (s) => [
+      `比重 ${s.share.toFixed(1)}%`,
+      data.has_baseline ? `變化 ${signed(s.share_delta, 2)} 點` : `漲跌 ${signed(s.change_pct, 2, "%")}`,
+      data.has_baseline ? `漲跌 ${signed(s.change_pct, 2, "%")}` : `買盤 ${signed(s.pressure, 0)}`,
+    ],
+    key,
+    (s) => s.name,
+    pick
+  );
+
+  const describe = (s) =>
+    data.has_baseline
+      ? `比重 ${signed(s.share_delta, 2)} 點 · 漲跌 ${signed(s.change_pct, 2, "%")}`
+      : `漲跌 ${signed(s.change_pct, 2, "%")} · 買盤 ${signed(s.pressure, 0)}`;
+  renderFlowList($("#tw-in"), sectors.filter((s) => s.signal === "inflow").slice(0, 6), describe, pick);
+  renderFlowList(
+    $("#tw-out"),
+    sectors.filter((s) => s.signal === "outflow").reverse().slice(0, 6),
+    describe,
+    pick
+  );
+
+  const selected = sectors.find((s) => s.name === key) || sectors.find((s) => s.signal === "inflow") || sectors[0];
+  renderTwDetail(selected, data);
+  renderNotes($("#tw-notes"), data.notes);
+}
+
+function renderTwDetail(sector, data) {
+  const box = $("#tw-detail");
+  box.replaceChildren();
+  if (!sector) return;
+  const head = el("div", "detail-head");
+  head.append(el("h2", "", sector.name), el("span", `badge ${sector.signal}`, SIGNAL_LABEL[sector.signal]));
+  box.append(head);
+
+  const metrics = el("div", "metrics");
+  metrics.append(
+    stat("今日比重", sector.share_now == null ? `${sector.share.toFixed(2)}%` : `${sector.share_now.toFixed(2)}%`),
+    stat("上一交易日比重", sector.share_prev == null ? "—" : `${sector.share_prev.toFixed(2)}%`),
+    stat("比重變化", sector.share_delta == null ? "—" : `${signed(sector.share_delta, 2)} 點`, tone(sector.share_delta)),
+    stat("加權漲跌", signed(sector.change_pct, 2, "%"), tone(sector.change_pct)),
+    stat("買盤位置", signed(sector.pressure, 0), tone(sector.pressure)),
+    stat("量能（對昨日同時段）", sector.rvol == null ? "—" : `${sector.rvol.toFixed(2)} 倍`),
+    stat("漲 / 跌家數", `${sector.up} / ${sector.down}`),
+    stat("三大法人", sector.inst_value == null ? "收盤後" : money(sector.inst_value), tone(sector.inst_value))
+  );
+  box.append(metrics);
+  box.append(el("p", "explain", "買盤位置：價格落在今天最高與最低之間的哪裡，+100 是收在最高、-100 是收在最低，用成交金額加權。"));
+
+  box.append(el("h3", "", "族群內候選"));
+  box.append(
+    el(
+      "p",
+      "explain",
+      "條件：漲 0.5% 到 8.5%（不追漲停）、成交至少 5 千萬、價位在今日區間上半部、量能不低於昨天同時段，收盤後法人不能賣超。"
+    )
+  );
+  if (!sector.picks.length) {
+    box.append(el("p", "muted", "這個族群目前沒有同時符合條件的股票。"));
+  } else {
+    const cards = el("div", "cards");
+    for (const stock of sector.picks) {
+      const card = el("div", "card");
+      const top = el("div", "card-top");
+      top.append(nameCell(stock.name, `${stock.code} · ${stock.market}`), el("strong", tone(stock.change_pct), signed(stock.change_pct, 2, "%")));
+      card.append(top, el("div", "muted", `${stock.price.toLocaleString("zh-Hant")} 元 · 成交 ${money(stock.value)}`), reasonList(stock.reasons));
+      cards.append(card);
+    }
+    box.append(cards);
+  }
+
+  box.append(el("h3", "", "族群成交金額前幾名"));
+  box.append(
+    table(
+      [
+        { label: "股票", render: (s) => nameCell(s.name, `${s.code} · ${s.market}`) },
+        { label: "股價", num: true, render: (s) => s.price.toLocaleString("zh-Hant") },
+        { label: "漲跌", num: true, tone: (s) => s.change_pct, render: (s) => signed(s.change_pct, 2, "%") },
+        { label: "成交（估）", num: true, render: (s) => money(s.value) },
+        { label: "買盤位置", num: true, tone: (s) => s.pressure, render: (s) => signed(s.pressure, 0) },
+        { label: "量能", num: true, render: (s) => (s.rvol == null ? "—" : `${s.rvol.toFixed(2)} 倍`) },
+        { label: "法人", num: true, tone: (s) => s.inst_value, render: (s) => money(s.inst_value) },
+      ],
+      sector.stocks
+    )
+  );
+}
+
+/* US sectors */
+
+function renderUs() {
+  const data = state.data.us;
+  if (!data) return;
+  const w = state.usWindow;
+  const bench = data.benchmark;
+  $("#headline").textContent = `美股資料到 ${data.last_day}（美東），${data.live ? "盤中、每 5 分鐘更新" : "目前休市"}。以 SPY 當大盤比較。`;
+  $("#us-stats").replaceChildren(
+    stat("資料日（美東）", data.last_day || "—"),
+    stat(`SPY ${w} 日`, signed(bench[`ret${w}`], 2, "%"), tone(bench[`ret${w}`])),
+    stat(`SPY ${w} 日資金流`, signed(bench[`cmf${w}`], 2), tone(bench[`cmf${w}`])),
+    stat("狀態", data.live ? "盤中" : "休市")
+  );
+  for (const chip of document.querySelectorAll("#us-windows .chip")) {
+    chip.classList.toggle("active", Number(chip.dataset.window) === w);
+  }
+
+  const sectors = [...data.sectors].sort((a, b) => (b[`cmf${w}`] ?? 0) - (a[`cmf${w}`] ?? 0));
+  const key = state.selected.us;
+  const pick = (sector) => {
+    state.selected.us = sector.symbol;
+    renderUs();
+    scrollToDetail("#us-detail");
+  };
+  renderMap(
+    $("#us-map"),
+    sectors,
+    (s) => Math.max((s[`dollars${w}`] || 0) / 1e9 / w, 0.5),
+    (s) => heat(s[`cmf${w}`], 0.25),
+    (s) => [s.symbol, `資金流 ${signed(s[`cmf${w}`], 2)}`, `漲跌 ${signed(s[`ret${w}`], 2, "%")}`],
+    key,
+    (s) => s.symbol,
+    pick
+  );
+  const describe = (s) => `${s.symbol} · 資金流 ${signed(s[`cmf${w}`], 2)} · ${signed(s[`ret${w}`], 2, "%")}`;
+  renderFlowList($("#us-in"), sectors.filter((s) => (s[`cmf${w}`] ?? 0) >= 0.05 && (s[`ret${w}`] ?? 0) > 0), describe, pick);
+  renderFlowList(
+    $("#us-out"),
+    sectors.filter((s) => (s[`cmf${w}`] ?? 0) <= -0.05 && (s[`ret${w}`] ?? 0) < 0).reverse(),
+    describe,
+    pick
+  );
+
+  const selected = sectors.find((s) => s.symbol === key) || sectors[0];
+  renderUsDetail(selected);
+  renderNotes($("#us-notes"), data.notes);
+}
+
+function renderUsDetail(sector) {
+  const box = $("#us-detail");
+  box.replaceChildren();
+  if (!sector) return;
+  const head = el("div", "detail-head");
+  head.append(el("h2", "", `${sector.label}（${sector.symbol}）`), el("span", `badge ${sector.signal}`, SIGNAL_LABEL[sector.signal]));
+  box.append(head);
+
+  const metrics = el("div", "metrics");
+  for (const n of [1, 5, 20]) {
+    metrics.append(
+      stat(`${n} 日漲跌`, signed(sector[`ret${n}`], 2, "%"), tone(sector[`ret${n}`])),
+      stat(`${n} 日資金流`, signed(sector[`cmf${n}`], 2), tone(sector[`cmf${n}`]))
+    );
+  }
+  metrics.append(
+    stat("20 日比大盤", signed(sector.rs20, 2, " 點"), tone(sector.rs20)),
+    stat("今日量比", sector.rvol == null ? "—" : `${sector.rvol.toFixed(2)} 倍`)
+  );
+  box.append(metrics);
+
+  box.append(el("h3", "", "族群內候選"));
+  box.append(el("p", "explain", "條件：5 日資金流強度至少 +0.05、5 日上漲、20 日比 SPY 強、今天量不低於平常的 0.9 倍。"));
+  if (!sector.picks.length) {
+    box.append(el("p", "muted", "這個族群目前沒有同時符合條件的股票。"));
+  } else {
+    const cards = el("div", "cards");
+    for (const stock of sector.picks) {
+      const card = el("div", "card");
+      const top = el("div", "card-top");
+      top.append(nameCell(stock.symbol, stock.name), el("strong", tone(stock.ret1), signed(stock.ret1, 2, "%")));
+      card.append(top, el("div", "muted", `$${stock.price}`), reasonList(stock.reasons));
+      cards.append(card);
+    }
+    box.append(cards);
+  }
+
+  box.append(el("h3", "", "主要成分股"));
+  box.append(
+    table(
+      [
+        { label: "股票", render: (s) => nameCell(s.symbol, s.name) },
+        { label: "價格", num: true, render: (s) => (s.price == null ? "—" : `$${s.price}`) },
+        { label: "1 日", num: true, tone: (s) => s.ret1, render: (s) => signed(s.ret1, 2, "%") },
+        { label: "5 日", num: true, tone: (s) => s.ret5, render: (s) => signed(s.ret5, 2, "%") },
+        { label: "20 日", num: true, tone: (s) => s.ret20, render: (s) => signed(s.ret20, 2, "%") },
+        { label: "5 日資金流", num: true, tone: (s) => s.cmf5, render: (s) => signed(s.cmf5, 2) },
+        { label: "5 日淨流（估）", num: true, tone: (s) => s.flow5, render: (s) => usd(s.flow5) },
+        { label: "20 日比大盤", num: true, tone: (s) => s.rs20, render: (s) => signed(s.rs20, 2) },
+        { label: "量比", num: true, render: (s) => (s.rvol == null ? "—" : s.rvol.toFixed(2)) },
+      ],
+      sector.stocks
+    )
+  );
+}
+
+/* Taiwan institutional watchlist */
+
+function renderScreen() {
+  const data = state.data.screen;
+  if (!data) return;
+  $("#headline").textContent = `${data.headline} 行情日 ${data.quote_date}。`;
+  $("#screen-stats").replaceChildren(
+    stat("行情日", data.quote_date),
+    stat("法人資料", data.inst_date || "尚未公布"),
+    stat("觀察名單", `${data.market.suitable_count} 檔`),
+    stat("上市成交金額", money(data.market.listed_value))
+  );
+  $("#screen-rules").textContent = `篩選：${data.rules.join("；")}。${data.otc_note || ""}`;
+  for (const chip of document.querySelectorAll(".subtabs .chip")) {
+    chip.classList.toggle("active", chip.dataset.list === state.screenList);
+  }
+  $("#screen-table").replaceChildren(
+    table(
+      [
+        { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.market}`) },
+        { label: "股價", num: true, render: (r) => r.close.toLocaleString("zh-Hant") },
+        { label: "漲跌", num: true, tone: (r) => r.change_pct, render: (r) => signed(r.change_pct, 2, "%") },
+        { label: "成交金額", num: true, render: (r) => money(r.trade_value) },
+        { label: "外資", num: true, tone: (r) => r.foreign_shares, render: (r) => lots(r.foreign_shares) },
+        { label: "投信", num: true, tone: (r) => r.trust_shares, render: (r) => lots(r.trust_shares) },
+        { label: "自營", num: true, tone: (r) => r.dealer_shares, render: (r) => lots(r.dealer_shares) },
+        { label: "法人估計", num: true, tone: (r) => r.inst_value, render: (r) => money(r.inst_value) },
+        { label: "條件", render: (r) => reasonList(r.reasons) },
+      ],
+      data[state.screenList] || []
+    )
+  );
+}
+
+/* Loading and navigation */
+
+const RENDERERS = { tw: renderTw, us: renderUs, screen: renderScreen };
+
+function renderLive() {
+  const data = state.data[state.view];
+  const badge = $("#live");
+  const live = Boolean(data && data.live);
+  badge.hidden = !live;
+  badge.textContent = live ? `盤中自動更新 · ${data.generated_at.slice(11, 16)}` : "";
+}
+
+async function load(view, quiet = false) {
+  if (state.loading[view]) return;
+  state.loading[view] = true;
+  if (view === state.view) $("#refresh").disabled = true;
+  if (!quiet && view === state.view) {
+    $("#status").textContent = state.data[view] ? "更新中。" : "第一次讀取全市場資料，大約要 15 到 40 秒。";
+  }
+  try {
+    const response = await fetch(ENDPOINTS[view], { cache: "no-store" });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || "讀取失敗");
+    state.data[view] = payload;
+    if (view === state.view) {
+      RENDERERS[view]();
+      $("#status").textContent = `更新時間 ${payload.generated_at}`;
+    }
+  } catch (error) {
+    if (view === state.view) $("#status").textContent = `讀取失敗：${error.message}`;
+  } finally {
+    state.loading[view] = false;
+    if (view === state.view) {
+      $("#refresh").disabled = false;
+      renderLive();
+    }
+  }
+}
+
+function show(view) {
+  state.view = view;
+  for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.view === view);
+  for (const name of Object.keys(ENDPOINTS)) $(`#view-${name}`).hidden = name !== view;
+  if (state.data[view]) {
+    RENDERERS[view]();
+    $("#status").textContent = `更新時間 ${state.data[view].generated_at}`;
+  } else {
+    $("#headline").textContent = "讀取中。";
+  }
+  renderLive();
+  if (!state.data[view]) load(view);
+}
+
+for (const tab of document.querySelectorAll(".tab")) {
+  tab.addEventListener("click", () => show(tab.dataset.view));
+}
+for (const chip of document.querySelectorAll("#us-windows .chip")) {
+  chip.addEventListener("click", () => {
+    state.usWindow = Number(chip.dataset.window);
+    renderUs();
+  });
+}
+for (const chip of document.querySelectorAll(".subtabs .chip")) {
+  chip.addEventListener("click", () => {
+    state.screenList = chip.dataset.list;
+    renderScreen();
+  });
+}
+$("#refresh").addEventListener("click", () => load(state.view));
+
+for (const [view, interval] of Object.entries(AUTO_REFRESH_MS)) {
+  setInterval(() => {
+    const data = state.data[view];
+    if (view === state.view && data && data.live && document.visibilityState === "visible") load(view, true);
+  }, interval);
+}
+document.addEventListener("visibilitychange", () => {
+  const data = state.data[state.view];
+  if (document.visibilityState === "visible" && data && data.live) load(state.view, true);
+});
+
+show("tw");

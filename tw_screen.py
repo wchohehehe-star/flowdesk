@@ -1,0 +1,186 @@
+"""Taiwan institutional-flow watchlist built from official end-of-day data."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+
+from common import CACHE, NETWORK_ERRORS, TW_TZ
+from tw_data import (
+    load_listed,
+    load_listed_institutions,
+    load_otc,
+    load_otc_institutions,
+    recent_days,
+)
+
+CACHE_SECONDS = 180
+MIN_TRADE_VALUE = 100_000_000
+MAX_GAIN = 9.5
+
+
+def blank_flow() -> dict:
+    return {
+        "foreign_shares": None,
+        "trust_shares": None,
+        "dealer_shares": None,
+        "inst_shares": None,
+    }
+
+
+def attach_flow(rows: list[dict], institutions: dict[str, dict]) -> None:
+    for row in rows:
+        flow = institutions.get(row["code"])
+        if flow:
+            row.update(flow)
+            row["inst_value"] = flow["inst_shares"] * row["close"]
+        else:
+            row.update(blank_flow())
+            row["inst_value"] = None
+
+
+def reasons_for(row: dict, aligned: bool) -> list[str]:
+    reasons = [f"成交金額 {row['trade_value'] / 1e8:.2f} 億"]
+    if aligned and row["inst_shares"] is not None:
+        if row["foreign_shares"] > 0 and row["trust_shares"] > 0:
+            reasons.append("外資與投信同向買超")
+        elif row["foreign_shares"] > 0:
+            reasons.append("外資買超")
+        elif row["trust_shares"] > 0:
+            reasons.append("投信買超")
+        reasons.append(f"三大法人估計 {row['inst_value'] / 1e8:.2f} 億")
+    reasons.append(f"漲幅 {row['change_pct']:.2f}%")
+    return reasons
+
+
+def is_suitable(row: dict) -> bool:
+    return (
+        row["trade_value"] >= MIN_TRADE_VALUE
+        and row["inst_shares"] is not None
+        and row["inst_shares"] > 0
+        and (row["foreign_shares"] > 0 or row["trust_shares"] > 0)
+        and 0 < row["change_pct"] < MAX_GAIN
+    )
+
+
+def is_intraday_candidate(row: dict) -> bool:
+    return row["trade_value"] >= MIN_TRADE_VALUE and 0.5 <= row["change_pct"] < MAX_GAIN
+
+
+def is_caution(row: dict) -> bool:
+    return (
+        row["inst_shares"] is not None
+        and row["inst_shares"] > 0
+        and row["change_pct"] < 0
+        and row["trade_value"] >= MIN_TRADE_VALUE
+    )
+
+
+def public_row(row: dict, aligned: bool) -> dict:
+    return {
+        "code": row["code"],
+        "name": row["name"],
+        "market": row["market"],
+        "close": round(row["close"], 2),
+        "change_pct": round(row["change_pct"], 2),
+        "trade_value": round(row["trade_value"]),
+        "foreign_shares": row["foreign_shares"],
+        "trust_shares": row["trust_shares"],
+        "dealer_shares": row["dealer_shares"],
+        "inst_shares": row["inst_shares"],
+        "inst_value": None if row["inst_value"] is None else round(row["inst_value"]),
+        "reasons": reasons_for(row, aligned and row["inst_shares"] is not None),
+    }
+
+
+def build_report() -> dict:
+    errors = []
+    listed_date, listed = None, []
+    for day in recent_days():
+        try:
+            listed_date, listed = load_listed(day)
+            break
+        except NETWORK_ERRORS as exc:
+            errors.append(f"上市 {day.isoformat()}: {exc}")
+    if not listed:
+        raise RuntimeError("讀不到上市行情。" + " ".join(errors[-2:]))
+
+    otc_note = ""
+    try:
+        otc_date, otc = load_otc()
+        if otc_date != listed_date:
+            otc = []
+            otc_note = f"上櫃公開行情是 {otc_date}，與上市 {listed_date} 不同，這次先不併入。"
+    except NETWORK_ERRORS:
+        otc = []
+        otc_note = "櫃買中心暫時沒有回應，這次只列上市股票。"
+
+    inst_date = None
+    institutions = {}
+    inst_error = ""
+    day = date.fromisoformat(listed_date)
+    try:
+        listed_inst_date, listed_inst = load_listed_institutions(day)
+        if listed_inst_date == listed_date:
+            institutions.update(listed_inst)
+            inst_date = listed_inst_date
+        if otc:
+            otc_inst_date, otc_inst = load_otc_institutions(day)
+            if otc_inst_date == listed_date:
+                institutions.update(otc_inst)
+    except NETWORK_ERRORS as exc:
+        inst_error = str(exc)
+
+    rows = listed + otc
+    attach_flow(rows, institutions)
+    aligned = inst_date == listed_date and bool(institutions)
+
+    if aligned:
+        suitable = [public_row(row, True) for row in rows if is_suitable(row)]
+        suitable.sort(key=lambda row: row["inst_value"] or 0, reverse=True)
+        mode = "aligned"
+        headline = "收盤後：法人買超，而且股價還在漲、成交金額夠大的觀察名單。"
+    else:
+        suitable = [public_row(row, False) for row in rows if is_intraday_candidate(row)]
+        suitable.sort(key=lambda row: row["trade_value"], reverse=True)
+        for row in suitable:
+            row["reasons"] = [
+                f"成交金額 {row['trade_value'] / 1e8:.2f} 億",
+                f"漲幅 {row['change_pct']:.2f}%",
+                "法人買賣超尚未公布，這列只代表成交金額集中",
+            ]
+        mode = "intraday"
+        headline = "法人資料還沒對上這一天，目前只依成交金額與漲幅篩。"
+        if inst_error:
+            headline += f"（{inst_error}）"
+
+    hot = [public_row(row, aligned) for row in sorted(rows, key=lambda item: item["trade_value"], reverse=True)[:20]]
+    caution = [public_row(row, True) for row in rows if is_caution(row)]
+    caution.sort(key=lambda row: row["inst_value"] or 0, reverse=True)
+
+    return {
+        "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M"),
+        "quote_date": listed_date,
+        "inst_date": inst_date,
+        "mode": mode,
+        "headline": headline,
+        "otc_note": otc_note,
+        "rules": [
+            "普通股 4 碼，不含 ETF 與權證",
+            "成交金額至少 1 億元",
+            "三大法人合計買超，且外資或投信至少一方買超",
+            "股價上漲，漲幅低於 9.5%",
+            "依法人買賣超股數乘上收盤價排序",
+        ],
+        "market": {
+            "listed_value": round(sum(row["trade_value"] for row in listed)),
+            "otc_value": round(sum(row["trade_value"] for row in otc)),
+            "suitable_count": len(suitable),
+        },
+        "suitable": suitable[:40],
+        "hot": hot,
+        "caution": caution[:15],
+    }
+
+
+def get_report() -> dict:
+    return CACHE.get("tw:screen", CACHE_SECONDS, build_report)

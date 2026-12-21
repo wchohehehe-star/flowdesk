@@ -1,0 +1,9 @@
+{
+  "name": "flowdesk 資金流向",
+  "short_name": "flowdesk",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f4ef",
+  "theme_color": "#1c1915",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
