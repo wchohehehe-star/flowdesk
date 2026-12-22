@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
 from common import NETWORK_ERRORS, TW_TZ, fetch_json, parse_number
@@ -322,13 +323,21 @@ def _mis_price(item: dict) -> float:
 def load_live_quotes(companies: dict[str, dict]) -> tuple[dict[str, dict], str, str, list[str]]:
     """TWSE MIS snapshot (about 20 seconds delayed) for every company given."""
     channels = [f"{info['ex']}_{code}.tw" for code, info in companies.items()]
+    batches = [channels[start : start + MIS_BATCH] for start in range(0, len(channels), MIS_BATCH)]
+
+    def _one(batch: list[str]):
+        try:
+            return fetch_json(MIS_URL + "|".join(batch), timeout=8)
+        except NETWORK_ERRORS:
+            return None
+
     quotes: dict[str, dict] = {}
     stamp = ("", "")
     failed = 0
-    for start in range(0, len(channels), MIS_BATCH):
-        try:
-            payload = fetch_json(MIS_URL + "|".join(channels[start : start + MIS_BATCH]), timeout=20)
-        except NETWORK_ERRORS:
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        payloads = list(pool.map(_one, batches))
+    for payload in payloads:
+        if not payload:
             failed += 1
             continue
         for item in payload.get("msgArray") or []:
