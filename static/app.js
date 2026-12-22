@@ -174,6 +174,31 @@ function starBtn(key) {
   return btn;
 }
 
+function lotsText(value) {
+  if (value == null) return "—";
+  return `${Math.round(value).toLocaleString("zh-Hant")} 張`;
+}
+
+function contracts(value) {
+  if (value == null) return "—";
+  return `${value > 0 ? "+" : ""}${Math.round(value).toLocaleString("zh-Hant")} 口`;
+}
+
+function renderFutures(target, futures) {
+  const old = target.querySelector(".futures-line");
+  if (old) old.remove();
+  if (!futures) return;
+  const tx = futures.tx || {};
+  const electronics = futures.electronics || {};
+  const txChange = tx.oi_change == null ? "" : `，未平倉比前次 ${contracts(tx.oi_change)}`;
+  const teChange = electronics.oi_change == null ? "" : `，未平倉比前次 ${contracts(electronics.oi_change)}`;
+  target.append(el(
+    "div",
+    "muted futures-line",
+    `${futures.date} 外資台指期淨未平倉 ${contracts(tx.net_oi)}，當日交易 ${contracts(tx.trade_net)}${txChange}。電子期貨淨未平倉 ${contracts(electronics.net_oi)}，當日交易 ${contracts(electronics.trade_net)}${teChange}。`
+  ));
+}
+
 function renderTemp(target, temp) {
   target.replaceChildren();
   if (!temp) return;
@@ -537,6 +562,7 @@ function renderTw() {
     $("#tw-explain").textContent = `長條是這個產業的成交金額比重，比${span}多了或少了幾個百分點。往右、紅色是資金移入；往左、綠色是資金移出。點一列看股票。`;
   }
   renderTemp($("#tw-temp"), data.temperature);
+  renderFutures($("#tw-temp"), data.futures);
   $("#tw-stats").replaceChildren(
     stat("行情", session),
     stat("全市場成交（估）", money(data.total_value)),
@@ -833,13 +859,29 @@ function renderScreen() {
     stat("觀察名單", `${data.market.suitable_count} 檔`),
     stat("上市成交金額", money(data.market.listed_value))
   );
-  $("#screen-rules").textContent = `篩選：${data.rules.join("；")}。${data.otc_note || ""}`;
+  const marginView = state.screenList === "margin";
+  $("#screen-rules").textContent = marginView
+    ? `融資資料日 ${data.margin_date || "尚未公布"}。融資增加占當日成交至少 10%，且成交至少 1,000 張。前 20 日平均增加至少 20 張才標倍數。${data.margin_note || ""}`
+    : `篩選：${data.rules.join("；")}。${data.otc_note || ""}`;
   for (const chip of document.querySelectorAll(".subtabs .chip")) {
     chip.classList.toggle("active", chip.dataset.list === state.screenList);
   }
-  $("#screen-table").replaceChildren(
-    table(
-      [
+  const columns = marginView
+    ? [
+        { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.market}`, r.code) },
+        { label: "股價", num: true, render: (r) => r.close.toLocaleString("zh-Hant") },
+        { label: "漲跌", num: true, tone: (r) => r.change_pct, render: (r) => signed(r.change_pct, 2, "%") },
+        { label: "融資增加", num: true, tone: (r) => r.margin_change, render: (r) => lotsText(r.margin_change) },
+        { label: "成交", num: true, render: (r) => lotsText(r.volume_lots) },
+        { label: "占成交", num: true, tone: (r) => r.margin_share, render: (r) => `${r.margin_share.toFixed(1)}%` },
+        { label: "融資餘額", num: true, render: (r) => lotsText(r.margin_balance) },
+        { label: "前20日平均", num: true, render: (r) => (r.margin_avg20 == null ? "—" : lotsText(r.margin_avg20)) },
+        { label: "倍數", num: true, render: (r) => (r.margin_multiple == null ? "—" : `${r.margin_multiple.toFixed(1)} 倍`) },
+        { label: "外資", num: true, tone: (r) => r.foreign_shares, render: (r) => lots(r.foreign_shares) },
+        { label: "投信", num: true, tone: (r) => r.trust_shares, render: (r) => lots(r.trust_shares) },
+        { label: "主題", render: (r) => r.themes || "—" },
+      ]
+    : [
         { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.market}`, r.code) },
         { label: "股價", num: true, render: (r) => r.close.toLocaleString("zh-Hant") },
         { label: "漲跌", num: true, tone: (r) => r.change_pct, render: (r) => signed(r.change_pct, 2, "%") },
@@ -850,10 +892,8 @@ function renderScreen() {
         { label: "自營", num: true, tone: (r) => r.dealer_shares, render: (r) => lots(r.dealer_shares) },
         { label: "法人估計", num: true, tone: (r) => r.inst_value, render: (r) => money(r.inst_value) },
         { label: "條件", render: (r) => reasonList(r.reasons) },
-      ],
-      data[state.screenList] || []
-    )
-  );
+      ];
+  $("#screen-table").replaceChildren(table(columns, data[state.screenList] || []));
 }
 
 /* Broker win-rate */
@@ -884,7 +924,7 @@ function renderBrokerMonitor(data) {
     $("#broker-table").replaceChildren();
     return;
   }
-  $("#headline").textContent = `黃金配對監控（已累積掃描 ${data.scanned_stocks} 檔中型股，追蹤 ${data.total_pairs} 組配對）：目前有 ${data.active_count} 組「開始買入／大買進場」。`;
+  $("#headline").textContent = `黃金配對監控（已累積掃描 ${data.scanned_stocks} 檔中型股，追蹤 ${data.total_pairs} 組配對）：目前有 ${data.active_count} 組可以跟，股價還沒跑掉、最近幾次也還有效。`;
   $("#broker-stats").replaceChildren(
     stat("累積已掃", `${data.scanned_stocks} 檔`),
     stat("黃金配對", `${data.total_pairs} 組`),
@@ -894,11 +934,14 @@ function renderBrokerMonitor(data) {
   $("#broker-table").replaceChildren(
     table(
       [
-        { label: "狀態", tone: (r) => (r.signal_rank >= 2 ? 1 : r.signal_rank === 1 ? 0 : -1), render: (r) => r.signal },
+        { label: "狀態", tone: (r) => (r.followable ? 1 : r.signal_rank === 1 ? 0 : -1), render: (r) => r.signal },
         { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.sector}`, r.code, { broker: r.broker, b: r.b, bhid: r.bhid }) },
         { label: "特殊分點", render: (r) => r.broker },
         { label: "最新1日", num: true, tone: (r) => r.recent_1d, render: (r) => `${r.recent_1d > 0 ? "+" : ""}${r.recent_1d.toLocaleString("zh-Hant")} 張` },
         { label: "近3日淨買", num: true, tone: (r) => r.recent_3d, render: (r) => `${r.recent_3d > 0 ? "+" : ""}${r.recent_3d.toLocaleString("zh-Hant")} 張` },
+        { label: "進場後", num: true, tone: (r) => r.gain_since, render: (r) => (r.gain_since == null ? "—" : signed(r.gain_since, 2, "%")) },
+        { label: "距進場", num: true, render: (r) => (r.days_later == null ? "—" : `${r.days_later} 日`) },
+        { label: "近3次", render: (r) => (r.recent_seen ? `${r.recent_wins}/${r.recent_seen}` : "—") },
         { label: "沉寂間隔", num: true, tone: (r) => (r.quiet_gap || 0) - 15, render: (r) => (r.quiet_gap == null ? "—" : `${r.quiet_gap} 日`) },
         { label: "5年出沒", render: (r) => (r.buy_days_5y == null ? "—" : `${r.buy_days_5y}天 · 均沉${r.avg_gap ?? "—"}日`) },
         { label: "大買門檻", num: true, render: (r) => (r.big_thresh3 == null ? "—" : `≥${r.big_thresh3} 張`) },

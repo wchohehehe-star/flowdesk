@@ -553,7 +553,191 @@ def load_history(before_iso: str, count: int = 10) -> list[dict]:
     return unique
 
 
+MARGIN_CACHE = Path(__file__).resolve().parent / ".cache" / "tw_margin"
+FUTURES_CACHE = Path(__file__).resolve().parent / ".cache" / "tw_futures"
 THEME_URL = "https://raw.githubusercontent.com/Sinotrade/shioaji-data/main/v1/tw/themes/themes.json"
+
+
+def load_listed_margin(day: date) -> tuple[str, dict[str, dict]]:
+    url = (
+        "https://www.twse.com.tw/exchangeReport/MI_MARGN"
+        f"?response=json&date={iso_compact(day)}&selectType=ALL"
+    )
+    payload = fetch_json(url)
+    if payload.get("stat") != "OK":
+        raise RuntimeError(payload.get("stat") or "上市融資尚未公布")
+    table = None
+    for item in payload.get("tables") or []:
+        fields = item.get("fields") or []
+        if "代號" in fields and "今日餘額" in fields:
+            table = item
+            break
+    if not table:
+        raise RuntimeError("上市融資回應裡沒有個股餘額")
+    found = {}
+    for raw in table.get("data") or []:
+        code = str(raw[0]).strip()
+        if not COMMON_CODE.match(code) or len(raw) < 7:
+            continue
+        previous = parse_number(raw[5])
+        balance = parse_number(raw[6])
+        found[code] = {
+            "name": str(raw[1]).strip(),
+            "market": "上市",
+            "prev": previous,
+            "balance": balance,
+            "change": balance - previous,
+        }
+    if not found:
+        raise RuntimeError("上市融資沒有普通股資料")
+    return compact_to_iso(payload.get("date") or iso_compact(day)), found
+
+
+def load_otc_margin(day: date) -> tuple[str, dict[str, dict]]:
+    url = (
+        "https://www.tpex.org.tw/web/stock/margin_trading/margin_balance/margin_bal_result.php"
+        f"?l=zh-tw&o=json&d={iso_to_roc_slash(day)}"
+    )
+    payload = fetch_json(url)
+    table = None
+    for item in payload.get("tables") or []:
+        fields = [str(field) for field in item.get("fields") or []]
+        if any("資餘額" in field for field in fields) and item.get("data"):
+            table = item
+            break
+    if not table:
+        raise RuntimeError("上櫃融資尚未公布")
+    fields = [str(field) for field in table.get("fields") or []]
+    if len(fields) < 7 or "資餘額" not in fields[6]:
+        raise RuntimeError("上櫃融資欄位和預期不同")
+    found = {}
+    for raw in table.get("data") or []:
+        code = str(raw[0]).strip()
+        if not COMMON_CODE.match(code) or len(raw) < 7:
+            continue
+        previous = parse_number(raw[2])
+        balance = parse_number(raw[6])
+        found[code] = {
+            "name": str(raw[1]).strip(),
+            "market": "上櫃",
+            "prev": previous,
+            "balance": balance,
+            "change": balance - previous,
+        }
+    if not found:
+        raise RuntimeError("上櫃融資沒有普通股資料")
+    stamp = str(table.get("date") or payload.get("date") or iso_to_roc_slash(day))
+    margin_date = roc_to_iso(stamp) if "/" in stamp or (stamp.isdigit() and len(stamp) == 7) else compact_to_iso(stamp)
+    return margin_date, found
+
+
+def load_margin_day(day: date) -> dict | None:
+    """One session of listed and OTC margin balances, in lots. Past days stay on disk."""
+    MARGIN_CACHE.mkdir(parents=True, exist_ok=True)
+    path = MARGIN_CACHE / f"{day.isoformat()}.json"
+    if path.exists():
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if cached.get("date") == day.isoformat() and cached.get("rows"):
+                return cached
+        except (OSError, ValueError):
+            pass
+    try:
+        listed_date, listed = load_listed_margin(day)
+    except NETWORK_ERRORS:
+        return None
+    if listed_date != day.isoformat():
+        return None
+    rows = dict(listed)
+    otc_ok = False
+    try:
+        otc_date, otc = load_otc_margin(day)
+        if otc_date == listed_date:
+            rows.update(otc)
+            otc_ok = True
+    except NETWORK_ERRORS:
+        pass
+    payload = {"date": listed_date, "rows": rows, "otc": otc_ok}
+    if otc_ok:
+        try:
+            path.write_text(json.dumps(payload), encoding="utf-8")
+        except OSError:
+            pass
+    return payload
+
+
+def latest_margin_day(start: date | None = None) -> dict | None:
+    day = start or datetime.now(TW_TZ).date()
+    for candidate in recent_days(10, day):
+        if candidate.weekday() >= 5:
+            continue
+        payload = load_margin_day(candidate)
+        if payload:
+            return payload
+    return None
+
+
+def load_margin_history(before_iso: str, count: int = 20) -> list[dict]:
+    start = date.fromisoformat(before_iso) - timedelta(days=1)
+    found = []
+    for candidate in recent_days(36, start):
+        if candidate.weekday() >= 5:
+            continue
+        payload = load_margin_day(candidate)
+        if payload and payload["date"] < before_iso:
+            found.append(payload)
+        if len(found) >= count:
+            break
+    return found
+
+
+def _futures_pick(rows: list[dict], contract: str) -> dict | None:
+    for row in rows:
+        if row.get("ContractCode") == contract and row.get("Item") == "外資及陸資":
+            return {
+                "net_oi": int(parse_number(row.get("OpenInterest(Net)"))),
+                "trade_net": int(parse_number(row.get("TradingVolume(Net)"))),
+            }
+    return None
+
+
+def load_futures() -> dict:
+    """Foreign net open interest for TX and electronics futures. OpenAPI returns the latest session."""
+    rows = fetch_json(
+        "https://openapi.taifex.com.tw/v1/MarketDataOfMajorInstitutionalTradersDetailsOfFuturesContractsBytheDate",
+        timeout=30,
+    )
+    if not isinstance(rows, list) or not rows:
+        raise RuntimeError("期貨法人資料是空的")
+    stamp = str(rows[0].get("Date") or "")
+    futures_date = compact_to_iso(stamp)
+    tx = _futures_pick(rows, "臺股期貨")
+    electronics = _futures_pick(rows, "電子期貨")
+    if not tx or not electronics:
+        raise RuntimeError("期貨法人資料裡沒有台指期或電子期貨")
+    FUTURES_CACHE.mkdir(parents=True, exist_ok=True)
+    path = FUTURES_CACHE / f"{futures_date}.json"
+    snapshot = {"date": futures_date, "tx": tx, "electronics": electronics}
+    try:
+        path.write_text(json.dumps(snapshot), encoding="utf-8")
+    except OSError:
+        pass
+    previous = None
+    for cached in sorted(FUTURES_CACHE.glob("*.json"), reverse=True):
+        if cached.stem >= futures_date:
+            continue
+        try:
+            previous = json.loads(cached.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous = None
+        break
+    if previous:
+        for key in ("tx", "electronics"):
+            before = (previous.get(key) or {}).get("net_oi")
+            if before is not None:
+                snapshot[key]["oi_change"] = snapshot[key]["net_oi"] - int(before)
+                snapshot[key]["prev_date"] = previous.get("date")
+    return snapshot
 
 
 def load_themes() -> dict:

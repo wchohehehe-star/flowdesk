@@ -12,6 +12,7 @@ from tw_data import (
     load_companies,
     load_inst_streaks,
     load_institutions,
+    load_futures,
     load_history,
     load_live_quotes,
     load_themes,
@@ -195,6 +196,14 @@ def build_groups(groups: dict[str, list[dict]], total_value: float, comparable_t
     return sectors
 
 
+def _futures_or_note(notes: list[str]) -> dict | None:
+    try:
+        return CACHE.get("tw:futures", 1800, load_futures)
+    except NETWORK_ERRORS as exc:
+        notes.append(f"期貨法人資料暫時讀不到（{exc}）")
+        return None
+
+
 def build_tw_sectors() -> dict:
     companies, notes = CACHE.get("tw:companies", 6 * 3600, load_companies)
     notes = list(notes)
@@ -313,6 +322,7 @@ def build_tw_sectors() -> dict:
         "up": up_count,
         "down": down_count,
         "temperature": market_temperature(up_count, down_count, avg_pressure, inflow_n, outflow_n),
+        "futures": _futures_or_note(notes),
         "notes": notes,
         "sectors": sectors,
         "themes": themes,

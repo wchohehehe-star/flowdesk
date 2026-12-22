@@ -91,6 +91,7 @@
         <button type="button" class="chip" data-list="streaks">法人連買 3 日+</button>
         <button type="button" class="chip" data-list="hot">成交金額最多</button>
         <button type="button" class="chip" data-list="caution">法人買超但股價下跌</button>
+        <button type="button" class="chip" data-list="margin">融資暴增</button>
       </div>
       <div class="table-wrap" id="screen-table"></div>
     </section>
@@ -108,7 +109,7 @@
         <button type="button" class="chip" data-code="2454">2454 聯發科</button>
         <button type="button" class="chip" data-code="2382">2382 廣達</button>
       </div>
-      <p class="explain">自動掃描中型熱門股（每日成交金額約 1～20 億，資本不大不小的股票才推得動），專抓「近 5 年大買日（單日買超前 25%）進場後 3 天快速反彈、之後 20 天續漲（3 日勝率 ≥52% 且加權超額為正、續漲率 ≥55%）」的特殊據點，且近 5 日仍在淨買超；專屬優勢是拿它在這檔的 3 日勝率比它在其他股票的平均，越高代表只對這檔特別準。</p>
+      <p class="explain">黃金配對開始買時，只把「進場後不超過 3 個交易日、股價還沒漲滿 4%，而且最近 3 次已走完的大買裡至少 2 次超額為正」算成可以跟。股價已經先漲、或最近幾次失效的，會留在表上但不再算進場。下面的掃描說明仍是找出配對用的歷史條件。</p>
       <div class="stats" id="broker-stats"></div>
       <div id="broker-table"></div>
     </section>

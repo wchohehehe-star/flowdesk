@@ -588,7 +588,61 @@ def get_broker_scan() -> dict:
 SPECIAL_FILE = Path(__file__).resolve().parent / "special_brokers.json"
 
 
-def _check_one_pair(pair: dict, start_str: str, end_str: str) -> dict:
+def _bars_for(code: str, cache: dict) -> list[dict]:
+    if code not in cache:
+        try:
+            _name, cache[code] = _fetch_price_series(code)
+        except RuntimeError:
+            cache[code] = []
+    return cache[code]
+
+
+def _buy_start(rows: list[dict]) -> str:
+    start = next((i for i, row in enumerate(rows[:3]) if row["net"] > 0), None)
+    if start is None:
+        return ""
+    index = start
+    while index + 1 < len(rows) and rows[index + 1]["net"] > 0:
+        index += 1
+    return rows[index]["date"]
+
+
+def _price_window(bars: list[dict], signal_date: str) -> tuple[float | None, int | None]:
+    if not bars or not signal_date:
+        return None, None
+    index = next((i for i, bar in enumerate(bars) if bar["date"] == signal_date), None)
+    if index is None:
+        return None, None
+    later = len(bars) - 1 - index
+    base = bars[index]["close"]
+    if base <= 0:
+        return None, later
+    gain = (bars[-1]["close"] / base - 1) * 100
+    return round(gain, 2), later
+
+
+def _recent_events(rows: list[dict], bars: list[dict], bench: list[dict], thresh: int) -> tuple[int, int]:
+    idx = {bar["date"]: i for i, bar in enumerate(bars)}
+    bench_idx = {bar["date"]: i for i, bar in enumerate(bench)}
+    events = []
+    for row in rows:
+        if row["net"] < thresh:
+            continue
+        at = idx.get(row["date"])
+        if at is None or at + 3 >= len(bars) or bars[at + 1]["open"] <= 0:
+            continue
+        ret = (bars[at + 3]["close"] / bars[at + 1]["open"] - 1) * 100
+        bench_at = bench_idx.get(row["date"])
+        if bench_at is not None and bench_at + 3 < len(bench) and bench[bench_at + 1]["open"] > 0:
+            ret -= (bench[bench_at + 3]["close"] / bench[bench_at + 1]["open"] - 1) * 100
+        events.append((row["date"], ret))
+    events.sort()
+    last = events[-3:]
+    wins = sum(1 for _date, ret in last if ret > 0)
+    return wins, len(last)
+
+
+def _check_one_pair(pair: dict, start_str: str, end_str: str, bars_cache: dict, bench: list[dict]) -> dict:
     broker = {"b": pair.get("b", ""), "bhid": pair.get("bhid", ""), "name": pair["broker"]}
     rows = _fetch_broker_history(pair["code"], broker, start_str, end_str) if broker["b"] and broker["bhid"] else []
     recent_1d = rows[0]["net"] if rows else 0
@@ -615,6 +669,22 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str) -> dict:
     else:
         signal = "觀望"
         signal_rank = 0
+    bars = _bars_for(pair["code"], bars_cache)
+    signal_date = _buy_start(rows) if signal_rank >= 2 else ""
+    gain, days_later = _price_window(bars, signal_date)
+    wins, seen = _recent_events(rows, bars, bench, int(thresh))
+    recent_ok = seen < 3 or wins >= 2
+    still_early = gain is not None and days_later is not None and days_later <= 3 and gain < 4
+    followable = signal_rank >= 2 and still_early and recent_ok
+    if signal_rank >= 2 and not recent_ok:
+        signal = "近期失效"
+        signal_rank = 1
+    elif signal_rank >= 2 and gain is None:
+        signal = "股價暫缺"
+        signal_rank = 1
+    elif signal_rank >= 2 and not still_early:
+        signal = "股價已先漲"
+        signal_rank = 1
     return {
         **pair,
         "last_date": recent_1d_date,
@@ -624,6 +694,12 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str) -> dict:
         "signal": signal,
         "signal_rank": signal_rank,
         "quiet_gap": quiet_gap,
+        "followable": followable,
+        "gain_since": gain,
+        "days_later": days_later,
+        "recent_wins": wins,
+        "recent_seen": seen,
+        "signal_date": signal_date,
     }
 
 
@@ -640,11 +716,15 @@ def build_special_monitor() -> dict:
     pairs = data.get("pairs") or []
     now = datetime.now(TW_TZ).date()
     end_str = f"{now.year}-{now.month}-{now.day}"
-    start = now - timedelta(days=75)
+    start = now - timedelta(days=365 * 5 + 10)
     start_str = f"{start.year}-{start.month}-{start.day}"
+    bench = _fetch_benchmark()
+    bars_cache: dict[str, list[dict]] = {}
+    for code in dict.fromkeys(pair["code"] for pair in pairs):
+        _bars_for(code, bars_cache)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        checked = list(pool.map(lambda p: _check_one_pair(p, start_str, end_str), pairs[:40]))
+        checked = list(pool.map(lambda p: _check_one_pair(p, start_str, end_str, bars_cache, bench), pairs))
 
     checked.sort(
         key=lambda x: (
@@ -655,7 +735,7 @@ def build_special_monitor() -> dict:
         ),
         reverse=True,
     )
-    active_count = sum(1 for x in checked if x["signal_rank"] >= 2)
+    active_count = sum(1 for x in checked if x.get("followable"))
     return {
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "list_updated_at": data.get("generated_at", ""),
@@ -667,7 +747,7 @@ def build_special_monitor() -> dict:
 
 
 def get_special_monitor() -> dict:
-    return CACHE.get("tw:brokers:monitor:v2", 300, build_special_monitor)
+    return CACHE.get("tw:brokers:monitor:v3", 300, build_special_monitor)
 
 
 def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "") -> dict:

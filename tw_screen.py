@@ -6,11 +6,16 @@ from datetime import date, datetime
 
 from common import CACHE, NETWORK_ERRORS, TW_TZ
 from tw_data import (
+    latest_margin_day,
     load_inst_streaks,
+    load_institutions,
     load_listed,
     load_listed_institutions,
+    load_margin_history,
     load_otc,
     load_otc_institutions,
+    load_session,
+    load_themes,
     recent_days,
 )
 
@@ -171,6 +176,13 @@ def build_report() -> dict:
         if (streaks.get(row["code"]) or {}).get("inst_streak", 0) >= 3 and row["trade_value"] >= MIN_TRADE_VALUE
     ]
     streak_rows.sort(key=lambda r: (r["inst_streak"], r["inst_value"] or 0, r["trade_value"]), reverse=True)
+    margin_rows, margin_date, margin_note = [], None, ""
+    try:
+        margin_rows, margin_date, margin_note = CACHE.get(
+            f"tw:margin:{listed_date}", 1800, build_margin_watch
+        )
+    except NETWORK_ERRORS as exc:
+        margin_note = f"融資資料暫時讀不到（{exc}）"
 
     return {
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M"),
@@ -196,7 +208,95 @@ def build_report() -> dict:
         "streaks": streak_rows[:40],
         "hot": hot,
         "caution": caution[:15],
+        "margin": margin_rows,
+        "margin_date": margin_date,
+        "margin_note": margin_note,
     }
+
+
+MARGIN_MIN_LOTS = 1000
+MARGIN_MIN_SHARE = 0.10
+MARGIN_AVG_FLOOR = 20
+
+
+def _theme_names() -> dict[str, list[str]]:
+    try:
+        book = CACHE.get("tw:themes", 6 * 3600, load_themes)
+    except NETWORK_ERRORS:
+        return {}
+    names: dict[str, list[str]] = {}
+    for theme in book.get("themes") or []:
+        for code in theme.get("members") or {}:
+            names.setdefault(code, []).append(theme["name"])
+    return names
+
+
+def build_margin_watch() -> tuple[list[dict], str | None, str]:
+    latest = latest_margin_day()
+    if not latest:
+        return [], None, "融資餘額暫時讀不到。"
+    margin_date = latest["date"]
+    session = load_session(date.fromisoformat(margin_date))
+    if not session:
+        return [], margin_date, "融資已公布，但這天的成交資料讀不到，無法計算占成交比例。"
+    history = load_margin_history(margin_date, 20)
+    institutions, _notes = load_institutions(margin_date)
+    themes = _theme_names()
+    changes = {}
+    try:
+        listed_date, listed_rows = load_listed(date.fromisoformat(margin_date))
+        if listed_date == margin_date:
+            changes.update({row["code"]: row["change_pct"] for row in listed_rows})
+    except NETWORK_ERRORS:
+        pass
+    try:
+        otc_date, otc_rows = load_otc()
+        if otc_date == margin_date:
+            changes.update({row["code"]: row["change_pct"] for row in otc_rows})
+    except NETWORK_ERRORS:
+        pass
+    rows = []
+    for code, item in latest["rows"].items():
+        change = item["change"]
+        close = (session.get("closes") or {}).get(code)
+        value = (session.get("values") or {}).get(code)
+        if change <= 0 or not close or not value:
+            continue
+        volume_lots = value / close / 1000
+        if volume_lots < MARGIN_MIN_LOTS:
+            continue
+        share = change / volume_lots
+        if share < MARGIN_MIN_SHARE:
+            continue
+        past = []
+        for day in history:
+            prev = (day.get("rows") or {}).get(code)
+            if prev:
+                past.append(prev["change"])
+        avg = round(sum(past) / len(past), 1) if len(past) >= 10 else None
+        multiple = round(change / avg, 1) if avg is not None and avg >= MARGIN_AVG_FLOOR else None
+        flow = institutions.get(code) or {}
+        rows.append({
+            "code": code,
+            "name": item["name"],
+            "market": item["market"],
+            "close": round(close, 2),
+            "change_pct": None if code not in changes else round(changes[code], 2),
+            "margin_change": round(change),
+            "volume_lots": round(volume_lots),
+            "margin_share": round(share * 100, 1),
+            "margin_balance": round(item["balance"]),
+            "margin_avg20": avg,
+            "margin_multiple": multiple,
+            "foreign_shares": flow.get("foreign_shares"),
+            "trust_shares": flow.get("trust_shares"),
+            "themes": "、".join((themes.get(code) or [])[:3]),
+        })
+    rows.sort(key=lambda row: row["margin_share"], reverse=True)
+    note = "" if latest.get("otc") else "上櫃融資這次沒有併入。"
+    if len(history) < 10:
+        note = (note + " " if note else "") + "前 20 日融資平均還在補齊，倍數先不標。"
+    return rows[:40], margin_date, note.strip()
 
 
 def get_report() -> dict:

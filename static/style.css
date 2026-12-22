@@ -229,6 +229,7 @@ td.empty { color: var(--muted); }
   border-radius: 12px;
   padding: 12px 14px;
 }
+.futures-line { margin-top: 8px; }
 .temp-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .temp-score { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .temp-track { height: 8px; border-radius: 999px; background: linear-gradient(90deg, #1f7a4d, #d9a036, #b02a2a); margin: 8px 0 6px; position: relative; }
