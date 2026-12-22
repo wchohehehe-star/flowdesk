@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import mean
 
@@ -38,7 +38,7 @@ def _save_progress(prog: dict) -> None:
     PROGRESS_FILE.write_text(json.dumps(prog, ensure_ascii=False), encoding="utf-8")
 
 
-def _build_universe(min_val: float, max_val: float) -> list[dict]:
+def _universe_from_live(min_val: float, max_val: float) -> list[dict]:
     tw = get_tw_sectors()
     seen = set()
     stocks = []
@@ -58,6 +58,39 @@ def _build_universe(min_val: float, max_val: float) -> list[dict]:
                 })
     stocks.sort(key=lambda x: x["value"], reverse=True)
     return stocks
+
+
+def _universe_from_prev_day(min_val: float, max_val: float) -> list[dict]:
+    """Used before the open, when live quotes have no trade value yet."""
+    from tw_data import load_baseline, load_companies
+
+    before = (datetime.now(TW_TZ).date() + timedelta(days=1)).isoformat()
+    values, base_date, _notes = load_baseline(before)
+    companies, _ = load_companies()
+    stocks = []
+    for code, val in values.items():
+        if not (min_val <= val <= max_val):
+            continue
+        info = companies.get(code) or {}
+        stocks.append({
+            "code": code,
+            "name": info.get("name") or code,
+            "sector": info.get("industry") or "其他",
+            "value": val,
+        })
+    stocks.sort(key=lambda x: x["value"], reverse=True)
+    print(f"用前一交易日 {base_date} 的成交金額篩大小（{len(stocks)} 檔）", flush=True)
+    return stocks
+
+
+def _build_universe(min_val: float, max_val: float) -> list[dict]:
+    # Always size stocks by the previous full session. Intraday value before the
+    # close makes mega-caps look mid-sized, so they would be scanned by mistake.
+    try:
+        return _universe_from_prev_day(min_val, max_val)
+    except Exception as exc:
+        print(f"前一交易日成交讀取失敗（{exc}），改用即時成交", flush=True)
+        return _universe_from_live(min_val, max_val)
 
 
 def _export_special_pairs(prog: dict) -> list[dict]:
