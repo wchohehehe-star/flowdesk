@@ -274,6 +274,13 @@ def summarize_group(
     share_prev = prev_cmp / comparable_prev * 100 if has_baseline else None
     inst_values = [s["inst_value"] for s in stocks if s["inst_value"] is not None]
     stocks = sorted(stocks, key=lambda s: s["value"], reverse=True)
+    top = stocks[0]
+    leader = {
+        "code": top["code"],
+        "name": top["name"],
+        "change_pct": top["change_pct"],
+        "value": top["value"],
+    }
     picks = [s for s in stocks if is_pick(s)]
     picks.sort(key=lambda s: ((s["rvol"] or 1.0) * s["value"]), reverse=True)
     deltas, returns, path = window_metrics(stocks, windows or [])
@@ -294,6 +301,7 @@ def summarize_group(
         "up": sum(1 for s in stocks if s["change_pct"] > 0),
         "down": sum(1 for s in stocks if s["change_pct"] < 0),
         "inst_value": sum(inst_values) if inst_values else None,
+        "leader": leader,
         "picks": [dict(s, reasons=pick_reasons(s)) for s in picks[:6]],
         "stocks": stocks[:STOCKS_PER_SECTOR],
     }

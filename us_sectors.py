@@ -253,6 +253,13 @@ def build_us_sectors() -> dict:
             stocks = [metrics[s] for s in holdings if s in metrics]
             stocks.sort(key=lambda s: s.get("cmf5") or 0, reverse=True)
             picks = [dict(s, reasons=us_reasons(s)) for s in stocks if is_us_pick(s)]
+            leader_src = max(stocks, key=lambda s: s.get("dollars1") or 0) if stocks else None
+            row["leader"] = None if leader_src is None else {
+                "symbol": leader_src["symbol"],
+                "name": leader_src["name"],
+                "ret1": leader_src.get("ret1"),
+                "dollars": leader_src.get("dollars1"),
+            }
             row["stocks"] = stocks
             row["picks"] = picks[:5]
             packed.append(row)

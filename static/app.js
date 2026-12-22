@@ -494,6 +494,14 @@ function renderNotes(target, notes) {
   target.replaceChildren(...(notes || []).map((note) => el("li", "", note)));
 }
 
+function leaderLabel(sector) {
+  const leader = sector && sector.leader;
+  if (!leader) return "";
+  const code = leader.code || leader.symbol;
+  const change = leader.change_pct ?? leader.ret1;
+  return `龍頭 ${leader.name || code} ${code} ${signed(change, 2, "%")}`;
+}
+
 function renderFlowList(target, sectors, describe, onPick) {
   target.replaceChildren();
   if (!sectors.length) {
@@ -502,7 +510,8 @@ function renderFlowList(target, sectors, describe, onPick) {
   }
   for (const sector of sectors) {
     const li = el("li", "clickable");
-    li.append(el("strong", "", sector.label || sector.name), el("span", "muted", describe(sector)));
+    const detail = [describe(sector), leaderLabel(sector)].filter(Boolean).join(" · ");
+    li.append(el("strong", "", sector.label || sector.name), el("span", "muted", detail));
     li.addEventListener("click", () => onPick(sector));
     target.append(li);
   }
@@ -519,7 +528,11 @@ function renderFlowChart(target, rows, selectedKey, keyOf, onPick) {
     const button = el("button", "flow-row");
     button.type = "button";
     if (keyOf(row) === selectedKey) button.classList.add("selected");
-    button.append(el("span", "flow-name", row.name));
+    const nameBox = el("span", "flow-name");
+    nameBox.append(el("span", "", row.name));
+    const leader = leaderLabel(row.sector);
+    if (leader) nameBox.append(el("span", "leader-tag", leader));
+    button.append(nameBox);
     const track = el("span", "flow-track");
     const bar = el("span", `flow-bar ${(row.value || 0) >= 0 ? "in" : "out"}`);
     bar.style.width = `${Math.min(Math.abs(row.value || 0) / scale, 1) * 50}%`;
@@ -543,6 +556,8 @@ function renderMap(target, sectors, sizeOf, colorOf, lines, selectedKey, keyOf, 
     if (keyOf(sector) === selectedKey) tile.classList.add("selected");
     tile.append(el("strong", "", sector.label || sector.name));
     for (const line of lines(sector)) tile.append(el("span", "", line));
+    const leader = leaderLabel(sector);
+    if (leader) tile.append(el("span", "leader-tag", leader));
     tile.addEventListener("click", () => onPick(sector));
     target.append(tile);
   }
@@ -746,6 +761,7 @@ function renderTwDetail(sector, data) {
   const path = (sector.share_path || []).slice(0, days);
   const thenShare = path.length ? path[path.length - 1] : sector.share_prev;
   head.append(el("h2", "", sector.name), el("span", `badge ${twSignal(sector, data)}`, SIGNAL_LABEL[twSignal(sector, data)]));
+  if (sector.leader) head.append(el("span", "leader-tag", leaderLabel(sector)));
   box.append(head);
 
   const metrics = el("div", "metrics");
@@ -793,7 +809,11 @@ function renderTwDetail(sector, data) {
   box.append(
     table(
       [
-        { label: "股票", render: (s) => nameCell(s.name, s.role ? `${s.code} · ${s.market} · ${s.role}` : `${s.code} · ${s.market}`, s.code) },
+        { label: "股票", render: (s) => {
+          const cell = nameCell(s.name, s.role ? `${s.code} · ${s.market} · ${s.role}` : `${s.code} · ${s.market}`, s.code);
+          if (sector.leader && s.code === sector.leader.code) cell.append(el("span", "leader-tag", "龍頭"));
+          return cell;
+        } },
         { label: "股價", num: true, render: (s) => s.price.toLocaleString("zh-Hant") },
         { label: "漲跌", num: true, tone: (s) => s.change_pct, render: (s) => signed(s.change_pct, 2, "%") },
         { label: "成交（估）", num: true, render: (s) => money(s.value) },
@@ -903,6 +923,7 @@ function renderUsDetail(sector, w) {
   const signal = usSignal(sector, days);
   const head = el("div", "detail-head");
   head.append(el("h2", "", `${sector.label}（${sector.symbol}）`), el("span", `badge ${signal}`, SIGNAL_LABEL[signal]));
+  if (sector.leader) head.append(el("span", "leader-tag", leaderLabel(sector)));
   box.append(head);
 
   const delta = (sector.share_deltas || [])[days - 1];
@@ -951,7 +972,11 @@ function renderUsDetail(sector, w) {
   box.append(
     table(
       [
-        { label: "股票", render: (s) => nameCell(s.symbol, s.name, s.symbol) },
+        { label: "股票", render: (s) => {
+          const cell = nameCell(s.symbol, s.name, s.symbol);
+          if (sector.leader && s.symbol === sector.leader.symbol) cell.append(el("span", "leader-tag", "龍頭"));
+          return cell;
+        } },
         { label: "價格", num: true, render: (s) => (s.price == null ? "—" : `$${s.price}`) },
         { label: "1 日", num: true, tone: (s) => s.ret1, render: (s) => signed(s.ret1, 2, "%") },
         { label: `近 ${days} 日`, num: true, tone: (s) => s[`ret${days}`], render: (s) => signed(s[`ret${days}`], 2, "%") },
