@@ -17,7 +17,7 @@ const state = {
 };
 
 const SNAPSHOT_KEY = "flowdesk_last_snapshot_v1";
-const SNAPSHOT_VIEWS = ["tw", "us", "screen"];
+const SNAPSHOT_VIEWS = ["tw", "us", "screen", "brokersMonitor", "brokersScan", "brokersSingle"];
 
 function readSnapshots() {
   try {
@@ -426,13 +426,28 @@ function mountInteractiveChart(data) {
   return host;
 }
 
+function showChart(data) {
+  $("#chart-title").textContent = `${data.code} ${data.name}`;
+  $("#chart-sub").textContent = data.support == null
+    ? (data.has_broker ? `近約 3 年股價 ＋ ${data.broker} 買賣超對照` : "近約 3 年股價走勢")
+    : `短線支撐 ${data.support} 元，${data.support_kind}。跌破就不要再跟這一次。`;
+  $("#chart-body").replaceChildren(mountInteractiveChart(data));
+}
+
 async function openStockChart(code, brokerInfo) {
   const modal = $("#chart-modal");
   modal.hidden = false;
-  $("#chart-title").textContent = `${code} 載入中…`;
-  $("#chart-sub").textContent = brokerInfo?.broker ? `同步載入 ${brokerInfo.broker} 近 3 年買賣超…` : "近約 3 年股價走勢";
-  $("#chart-stats").replaceChildren();
-  $("#chart-body").replaceChildren(el("p", "muted", "載入圖表中…"));
+  const chartKey = `${code}:${brokerInfo?.b || ""}:${brokerInfo?.bhid || ""}`;
+  const previous = state.data.charts?.[chartKey];
+  if (previous) {
+    showChart(previous);
+    $("#chart-sub").textContent = `先顯示上次圖表，新資料讀取中。`;
+  } else {
+    $("#chart-title").textContent = `${code} 載入中…`;
+    $("#chart-sub").textContent = brokerInfo?.broker ? `同步載入 ${brokerInfo.broker} 近 3 年買賣超…` : "近約 3 年股價走勢";
+    $("#chart-stats").replaceChildren();
+    $("#chart-body").replaceChildren(el("p", "muted", "載入圖表中…"));
+  }
   try {
     const qs = new URLSearchParams({ code });
     if (brokerInfo?.b && brokerInfo?.bhid) {
@@ -443,13 +458,12 @@ async function openStockChart(code, brokerInfo) {
     const resp = await fetch(`/api/tw/chart?${qs.toString()}`, { cache: "no-store" });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || "無法載入圖表");
-    $("#chart-title").textContent = `${data.code} ${data.name}`;
-    $("#chart-sub").textContent = data.support == null
-      ? (data.has_broker ? `近約 3 年股價 ＋ ${data.broker} 買賣超對照` : "近約 3 年股價走勢")
-      : `短線支撐 ${data.support} 元，${data.support_kind}。跌破就不要再跟這一次。`;
-    $("#chart-body").replaceChildren(mountInteractiveChart(data));
+    state.data.charts = state.data.charts || {};
+    state.data.charts[chartKey] = data;
+    showChart(data);
   } catch (err) {
-    $("#chart-body").replaceChildren(el("p", "muted", `載入失敗：${err.message}`));
+    if (!previous) $("#chart-body").replaceChildren(el("p", "muted", `載入失敗：${err.message}`));
+    else $("#chart-sub").textContent = `更新失敗，仍顯示上次圖表：${err.message}`;
   }
 }
 
@@ -985,20 +999,35 @@ function renderScreen() {
 /* Broker win-rate */
 
 async function loadBrokerMonitor() {
+  if (state.loading.brokersMonitor) return;
+  state.loading.brokersMonitor = true;
   const btn = $("#broker-monitor-btn");
   if (btn) btn.disabled = true;
-  $("#headline").textContent = "正在檢查黃金配對名單裡，哪些特殊據點最近開始買入…";
-  $("#status").textContent = "監控檢查中（只要幾秒）…";
+  const previous = state.data.brokersMonitor;
+  if (previous) {
+    if (state.view === "brokers") renderBrokerMonitor(previous);
+    $("#status").textContent = `先顯示上次資料（${previous.generated_at}），新資料讀取中。`;
+  } else {
+    $("#headline").textContent = "正在檢查黃金配對名單裡，哪些特殊據點最近開始買入…";
+    $("#status").textContent = "監控檢查中（只要幾秒）…";
+  }
   try {
     const resp = await fetch("/api/tw/brokers/monitor", { cache: "no-store" });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || "監控失敗");
     state.data.brokersMonitor = data;
-    renderBrokerMonitor(data);
-    $("#status").textContent = `監控更新：${data.generated_at}`;
+    state.stale.brokersMonitor = false;
+    saveSnapshot("brokersMonitor", data);
+    if (state.view === "brokers") {
+      renderBrokerMonitor(data);
+      $("#status").textContent = `監控更新：${data.generated_at}`;
+    }
   } catch (err) {
-    $("#status").textContent = `監控失敗：${err.message}`;
+    $("#status").textContent = state.data.brokersMonitor
+      ? `更新失敗，仍顯示上次資料：${err.message}`
+      : `監控失敗：${err.message}`;
   } finally {
+    state.loading.brokersMonitor = false;
     if (btn) btn.disabled = false;
   }
 }
@@ -1047,20 +1076,33 @@ function renderBrokerMonitor(data) {
 }
 
 async function loadBrokerScan() {
+  if (state.loading.brokersScan) return;
+  state.loading.brokersScan = true;
   const btn = $("#broker-scan-btn");
   btn.disabled = true;
-  $("#headline").textContent = "正在掃描中型熱門股（成交金額 1～20 億）近 5 年「大買後 3 天」快速反彈勝率（首次約 20～40 秒，之後讀快取秒開）…";
-  $("#status").textContent = "掃描中，請稍候。";
+  const previous = state.data.brokersScan;
+  if (previous) {
+    renderBrokerScan(previous);
+    $("#status").textContent = `先顯示上次資料（${previous.generated_at}），新資料讀取中。`;
+  } else {
+    $("#headline").textContent = "正在掃描中型熱門股（成交金額 1～20 億）近 5 年「大買後 3 天」快速反彈勝率（首次約 20～40 秒，之後讀快取秒開）…";
+    $("#status").textContent = "掃描中，請稍候。";
+  }
   try {
     const resp = await fetch("/api/tw/brokers/scan", { cache: "no-store" });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || "掃描失敗");
     state.data.brokersScan = data;
+    state.stale.brokersScan = false;
+    saveSnapshot("brokersScan", data);
     renderBrokerScan(data);
     $("#status").textContent = `掃描完成：${data.generated_at}`;
   } catch (err) {
-    $("#status").textContent = `掃描失敗：${err.message}`;
+    $("#status").textContent = state.data.brokersScan
+      ? `更新失敗，仍顯示上次資料：${err.message}`
+      : `掃描失敗：${err.message}`;
   } finally {
+    state.loading.brokersScan = false;
     btn.disabled = false;
   }
 }
@@ -1097,17 +1139,27 @@ async function loadBrokerSingle(code) {
   const clean = (code || $("#broker-input").value || "2330").trim().toUpperCase();
   $("#broker-input").value = clean;
   $("#broker-btn").disabled = true;
-  $("#headline").textContent = `正在查詢 ${clean} 近 5 年主力分點勝率（看大買後 3 天反彈表現）…`;
-  $("#status").textContent = "查詢中，約 5 秒。";
+  const previous = state.data.brokersSingle;
+  if (previous && previous.code === clean) {
+    renderBrokerSingle(previous);
+    $("#status").textContent = `先顯示上次資料（${previous.generated_at}），新資料讀取中。`;
+  } else {
+    $("#headline").textContent = `正在查詢 ${clean} 近 5 年主力分點勝率（看大買後 3 天反彈表現）…`;
+    $("#status").textContent = "查詢中，約 5 秒。";
+  }
   try {
     const resp = await fetch(`/api/tw/brokers?code=${encodeURIComponent(clean)}`, { cache: "no-store" });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || "查詢失敗");
     state.data.brokersSingle = data;
+    state.stale.brokersSingle = false;
+    saveSnapshot("brokersSingle", data);
     renderBrokerSingle(data);
     $("#status").textContent = `查詢完成：${data.generated_at}`;
   } catch (err) {
-    $("#status").textContent = `查詢失敗：${err.message}`;
+    $("#status").textContent = state.data.brokersSingle && state.data.brokersSingle.code === clean
+      ? `更新失敗，仍顯示上次資料：${err.message}`
+      : `查詢失敗：${err.message}`;
   } finally {
     $("#broker-btn").disabled = false;
   }
@@ -1255,18 +1307,48 @@ function show(view) {
   for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.view === view);
   for (const name of ["tw", "us", "screen", "brokers", "watch"]) $(`#view-${name}`).hidden = name !== view;
   if (view === "brokers") {
-    if (state.data.brokersMonitor) renderBrokerMonitor(state.data.brokersMonitor);
-    else if (state.data.brokersScan) renderBrokerScan(state.data.brokersScan);
-    else if (state.data.brokersSingle) renderBrokerSingle(state.data.brokersSingle);
-    else loadBrokerMonitor();
+    if (state.data.brokersMonitor) {
+      renderBrokerMonitor(state.data.brokersMonitor);
+      $("#status").textContent = state.stale.brokersMonitor
+        ? `先顯示上次資料（${state.data.brokersMonitor.generated_at}），新資料讀取中。`
+        : `監控更新：${state.data.brokersMonitor.generated_at}`;
+      if (state.stale.brokersMonitor) loadBrokerMonitor();
+    } else if (state.data.brokersScan) {
+      renderBrokerScan(state.data.brokersScan);
+      $("#status").textContent = state.stale.brokersScan
+        ? `先顯示上次資料（${state.data.brokersScan.generated_at}），新資料讀取中。`
+        : `掃描完成：${state.data.brokersScan.generated_at}`;
+      if (state.stale.brokersScan) loadBrokerScan();
+    } else if (state.data.brokersSingle) {
+      renderBrokerSingle(state.data.brokersSingle);
+      $("#status").textContent = state.stale.brokersSingle
+        ? `先顯示上次資料（${state.data.brokersSingle.generated_at}），新資料讀取中。`
+        : `查詢完成：${state.data.brokersSingle.generated_at}`;
+      if (state.stale.brokersSingle) loadBrokerSingle(state.data.brokersSingle.code);
+    } else {
+      loadBrokerMonitor();
+    }
     renderLive();
     return;
   }
   if (view === "watch") {
     renderWatch();
-    if (!state.data.tw || state.stale.tw) load("tw", true).then(() => state.view === "watch" && renderWatch());
-    if (!state.data.us || state.stale.us) load("us", true).then(() => state.view === "watch" && renderWatch());
-    $("#status").textContent = "自選股已儲存於本機瀏覽器。";
+    const waiting = !state.data.tw || state.stale.tw || !state.data.us || state.stale.us;
+    $("#status").textContent = waiting
+      ? "先顯示上次自選資料，新資料讀取中。"
+      : "自選股已儲存於本機瀏覽器。";
+    if (waiting) {
+      Promise.all([
+        !state.data.tw || state.stale.tw ? load("tw", true) : Promise.resolve(),
+        !state.data.us || state.stale.us ? load("us", true) : Promise.resolve(),
+      ]).then(() => {
+        if (state.view !== "watch") return;
+        renderWatch();
+        $("#status").textContent = state.stale.tw || state.stale.us
+          ? "更新失敗，仍顯示上次自選資料。"
+          : "自選股已更新。";
+      });
+    }
     renderLive();
     return;
   }
@@ -1338,7 +1420,20 @@ for (const chip of document.querySelectorAll(".subtabs .chip")) {
     renderScreen();
   });
 }
-$("#refresh").addEventListener("click", () => load(state.view));
+$("#refresh").addEventListener("click", () => {
+  if (state.view === "brokers") loadBrokerMonitor();
+  else if (state.view === "watch") {
+    renderWatch();
+    $("#status").textContent = "先顯示上次自選資料，新資料讀取中。";
+    Promise.all([load("tw", true), load("us", true)]).then(() => {
+      if (state.view !== "watch") return;
+      renderWatch();
+      $("#status").textContent = state.stale.tw || state.stale.us
+        ? "更新失敗，仍顯示上次自選資料。"
+        : "自選股已更新。";
+    });
+  } else load(state.view);
+});
 
 restoreSnapshots();
 show("tw");
