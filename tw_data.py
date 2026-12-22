@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 from common import NETWORK_ERRORS, TW_TZ, fetch_json, parse_number
+
+SESSION_CACHE = Path(__file__).resolve().parent / ".cache" / "tw_sessions"
 
 COMMON_CODE = re.compile(r"^[1-9]\d{3}$")
 MIS_URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&delay=0&ex_ch="
@@ -461,3 +465,129 @@ def load_baseline(before_iso: str) -> tuple[dict[str, float], str | None, list[s
     else:
         values.update(otc_values)
     return values, base_date, notes
+
+
+def load_otc_session(day: date) -> tuple[str, dict[str, float], dict[str, float]]:
+    """OTC trade value and close for one past session."""
+    url = (
+        "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes"
+        f"?date={day.year:04d}%2F{day.month:02d}%2F{day.day:02d}&response=json"
+    )
+    payload = fetch_json(url, timeout=40)
+    table = (payload.get("tables") or [{}])[0]
+    fields = table.get("fields") or []
+    if "代號" not in fields or "成交金額(元)" not in fields or "收盤" not in fields:
+        raise RuntimeError("櫃買回應裡沒有收盤或成交金額")
+    code_at = fields.index("代號")
+    value_at = fields.index("成交金額(元)")
+    close_at = fields.index("收盤")
+    values, closes = {}, {}
+    for raw in table.get("data") or []:
+        code = str(raw[code_at]).strip()
+        value = parse_number(raw[value_at])
+        close = parse_number(raw[close_at])
+        if COMMON_CODE.match(code) and value > 0 and close > 0:
+            values[code] = value
+            closes[code] = close
+    if not values or not table.get("date"):
+        raise RuntimeError("櫃買這天沒有資料")
+    return roc_to_iso(str(table["date"])), values, closes
+
+
+def load_session(day: date) -> dict | None:
+    """Completed session trade values and closes. Past days are cached on disk."""
+    SESSION_CACHE.mkdir(parents=True, exist_ok=True)
+    path = SESSION_CACHE / f"{day.isoformat()}.json"
+    if path.exists():
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if cached.get("values") and cached.get("date"):
+                return cached
+        except (OSError, ValueError):
+            pass
+    try:
+        listed_date, listed_rows = load_listed(day)
+    except NETWORK_ERRORS:
+        return None
+    if listed_date != day.isoformat():
+        return None
+    values = {row["code"]: row["trade_value"] for row in listed_rows}
+    closes = {row["code"]: row["close"] for row in listed_rows}
+    otc_ok = False
+    try:
+        otc_date, otc_values, otc_closes = load_otc_session(day)
+        if otc_date == listed_date:
+            values.update(otc_values)
+            closes.update(otc_closes)
+            otc_ok = True
+    except NETWORK_ERRORS:
+        pass
+    session = {"date": listed_date, "values": values, "closes": closes}
+    if otc_ok:
+        try:
+            path.write_text(json.dumps(session), encoding="utf-8")
+        except OSError:
+            pass
+    return session
+
+
+def load_history(before_iso: str, count: int = 10) -> list[dict]:
+    """Up to `count` completed sessions before `before_iso`, newest first."""
+    start = date.fromisoformat(before_iso) - timedelta(days=1)
+    candidates = [day for day in recent_days(22, start) if day.weekday() < 5][:16]
+    found = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for session in pool.map(load_session, candidates):
+            if session and session["date"] < before_iso:
+                found.append(session)
+    found.sort(key=lambda item: item["date"], reverse=True)
+    unique = []
+    seen = set()
+    for session in found:
+        if session["date"] in seen:
+            continue
+        seen.add(session["date"])
+        unique.append(session)
+        if len(unique) >= count:
+            break
+    return unique
+
+
+THEME_URL = "https://raw.githubusercontent.com/Sinotrade/shioaji-data/main/v1/tw/themes/themes.json"
+
+
+def load_themes() -> dict:
+    """Concept themes with member stock codes. One stock may belong to several themes."""
+    payload = fetch_json(THEME_URL, timeout=30)
+    if not isinstance(payload, list) or not payload:
+        raise RuntimeError("主題清單是空的")
+    themes = []
+    as_of = ""
+    for item in payload:
+        if not isinstance(item, dict) or item.get("kind") != "theme":
+            continue
+        stage_names = {
+            str(stage.get("id")): str(stage.get("name") or "")
+            for stage in item.get("stages") or []
+            if isinstance(stage, dict) and stage.get("id")
+        }
+        members: dict[str, str] = {}
+        for member in item.get("members") or []:
+            if not isinstance(member, dict):
+                continue
+            code = str(member.get("id") or "").split(".")[-1].strip()
+            if not COMMON_CODE.match(code) or code in members:
+                continue
+            members[code] = stage_names.get(str(member.get("stage") or ""), "")
+        if len(members) < 2:
+            continue
+        stamp = str(item.get("as_of") or "")
+        if stamp > as_of:
+            as_of = stamp
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        themes.append({"id": str(item.get("id") or name), "name": name, "members": members})
+    if not themes:
+        raise RuntimeError("主題清單裡沒有可用的題材")
+    return {"as_of": as_of, "themes": themes}

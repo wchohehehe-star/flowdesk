@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from common import CACHE, TW_TZ
+from common import CACHE, NETWORK_ERRORS, TW_TZ
 from tw_data import (
     EXCLUDED_INDUSTRIES,
     load_baseline,
@@ -12,7 +12,9 @@ from tw_data import (
     load_companies,
     load_inst_streaks,
     load_institutions,
+    load_history,
     load_live_quotes,
+    load_themes,
 )
 
 LIVE_TTL = 45
@@ -89,12 +91,16 @@ def is_pick(stock: dict) -> bool:
     )
 
 
-def classify(sector: dict) -> str:
-    delta = sector["share_delta"]
+def classify(sector: dict, days: int = 1) -> str:
+    deltas = sector.get("share_deltas") or []
+    returns = sector.get("window_returns") or []
+    delta = deltas[days - 1] if len(deltas) >= days else sector["share_delta"]
+    change = returns[days - 1] if len(returns) >= days and returns[days - 1] is not None else sector["change_pct"]
+    threshold = SHIFT_THRESHOLD * days
     if delta is not None:
-        if delta >= SHIFT_THRESHOLD and sector["change_pct"] > 0:
+        if delta >= threshold and change > 0:
             return "inflow"
-        if delta <= -SHIFT_THRESHOLD and sector["change_pct"] < 0:
+        if delta <= -threshold and change < 0:
             return "outflow"
         return "neutral"
     if sector["change_pct"] > 1 and sector["pressure"] > 20:
@@ -102,6 +108,91 @@ def classify(sector: dict) -> str:
     if sector["change_pct"] < -1 and sector["pressure"] < -20:
         return "outflow"
     return "neutral"
+
+
+def window_metrics(stocks: list[dict], windows: list[dict]) -> tuple[list, list, list]:
+    deltas, returns, path = [], [], []
+    for window in windows:
+        members = [s for s in stocks if window["values"].get(s["code"])]
+        if not members or window["today"] <= 0 or window["prev"] <= 0:
+            deltas.append(None)
+            returns.append(None)
+            path.append(None)
+            continue
+        share_now = sum(s["value"] for s in members) / window["today"] * 100
+        share_prev = sum(window["values"][s["code"]] for s in members) / window["prev"] * 100
+        deltas.append(round(share_now - share_prev, 2))
+        day_value = sum(window["values"].get(s["code"], 0) for s in stocks)
+        path.append(round(day_value / window["prev"] * 100, 2))
+        weighted = []
+        for stock in members:
+            close = window["closes"].get(stock["code"])
+            if close:
+                weighted.append(((stock["price"] / close - 1) * 100, stock["value"]))
+        weight = sum(item[1] for item in weighted)
+        returns.append(round(sum(ret * value for ret, value in weighted) / weight, 2) if weight else None)
+    return deltas, returns, path
+
+
+def summarize_group(
+    name: str,
+    stocks: list[dict],
+    total_value: float,
+    comparable_today: float,
+    comparable_prev: float,
+    has_baseline: bool,
+    progress: float,
+    windows: list[dict] | None = None,
+) -> dict | None:
+    value = sum(s["value"] for s in stocks)
+    if value <= 0:
+        return None
+    today_cmp = sum(s["value"] for s in stocks if s["prev_value"])
+    prev_cmp = sum(s["prev_value"] for s in stocks if s["prev_value"])
+    share_now = today_cmp / comparable_today * 100 if has_baseline else None
+    share_prev = prev_cmp / comparable_prev * 100 if has_baseline else None
+    inst_values = [s["inst_value"] for s in stocks if s["inst_value"] is not None]
+    stocks = sorted(stocks, key=lambda s: s["value"], reverse=True)
+    picks = [s for s in stocks if is_pick(s)]
+    picks.sort(key=lambda s: ((s["rvol"] or 1.0) * s["value"]), reverse=True)
+    deltas, returns, path = window_metrics(stocks, windows or [])
+    sector = {
+        "name": name,
+        "count": len(stocks),
+        "value": value,
+        "share": round(value / total_value * 100, 2) if total_value else 0.0,
+        "share_now": None if share_now is None else round(share_now, 2),
+        "share_prev": None if share_prev is None else round(share_prev, 2),
+        "share_delta": None if share_now is None else round(share_now - share_prev, 2),
+        "share_deltas": deltas,
+        "window_returns": returns,
+        "share_path": path,
+        "change_pct": round(sum(s["value"] * s["change_pct"] for s in stocks) / value, 2),
+        "pressure": round(sum(s["value"] * s["pressure"] for s in stocks) / value),
+        "rvol": round(today_cmp / (prev_cmp * progress), 2) if prev_cmp else None,
+        "up": sum(1 for s in stocks if s["change_pct"] > 0),
+        "down": sum(1 for s in stocks if s["change_pct"] < 0),
+        "inst_value": sum(inst_values) if inst_values else None,
+        "picks": [dict(s, reasons=pick_reasons(s)) for s in picks[:6]],
+        "stocks": stocks[:STOCKS_PER_SECTOR],
+    }
+    sector["signal"] = classify(sector)
+    for stock in sector["stocks"] + sector["picks"]:
+        stock.pop("prev_value", None)
+    return sector
+
+
+def build_groups(groups: dict[str, list[dict]], total_value: float, comparable_today: float, comparable_prev: float, has_baseline: bool, progress: float, windows: list[dict] | None = None) -> list[dict]:
+    sectors = []
+    for name, stocks in groups.items():
+        sector = summarize_group(name, stocks, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
+        if sector:
+            sectors.append(sector)
+    if has_baseline:
+        sectors.sort(key=lambda s: s["share_delta"], reverse=True)
+    else:
+        sectors.sort(key=lambda s: s["change_pct"] * s["share"], reverse=True)
+    return sectors
 
 
 def build_tw_sectors() -> dict:
@@ -123,10 +214,11 @@ def build_tw_sectors() -> dict:
     streak_ref = quote_date if institutions else (base_date or quote_date)
     streaks = CACHE.get(f"tw:streaks:{streak_ref}", 6 * 3600, lambda: load_inst_streaks(streak_ref))
 
+    stocks_by_code: dict[str, dict] = {}
     groups: dict[str, list[dict]] = {}
     for code, quote in quotes.items():
-        info = companies[code]
-        if info["industry"] in EXCLUDED_INDUSTRIES or quote["value"] <= 0:
+        info = companies.get(code)
+        if not info or info["industry"] in EXCLUDED_INDUSTRIES or quote["value"] <= 0:
             continue
         prev_value = baseline.get(code)
         flow = institutions.get(code)
@@ -144,55 +236,64 @@ def build_tw_sectors() -> dict:
             "inst_value": round(flow["inst_shares"] * quote["price"]) if flow else None,
             "inst_streak": st.get("inst_streak", 0),
         }
+        stocks_by_code[code] = stock
         groups.setdefault(info["industry"], []).append(stock)
 
-    total_value = sum(stock["value"] for stocks in groups.values() for stock in stocks)
-    comparable_today = sum(s["value"] for stocks in groups.values() for s in stocks if s["prev_value"])
-    comparable_prev = sum(s["prev_value"] for stocks in groups.values() for s in stocks if s["prev_value"])
+    total_value = sum(stock["value"] for stock in stocks_by_code.values())
+    comparable_today = sum(s["value"] for s in stocks_by_code.values() if s["prev_value"])
+    comparable_prev = sum(s["prev_value"] for s in stocks_by_code.values() if s["prev_value"])
     has_baseline = comparable_today > 0 and comparable_prev > 0
 
-    sectors = []
-    for name, stocks in groups.items():
-        value = sum(s["value"] for s in stocks)
-        if value <= 0:
-            continue
-        today_cmp = sum(s["value"] for s in stocks if s["prev_value"])
-        prev_cmp = sum(s["prev_value"] for s in stocks if s["prev_value"])
-        share_now = today_cmp / comparable_today * 100 if has_baseline else None
-        share_prev = prev_cmp / comparable_prev * 100 if has_baseline else None
-        inst_values = [s["inst_value"] for s in stocks if s["inst_value"] is not None]
-        stocks.sort(key=lambda s: s["value"], reverse=True)
-        picks = [s for s in stocks if is_pick(s)]
-        picks.sort(key=lambda s: ((s["rvol"] or 1.0) * s["value"]), reverse=True)
-        sector = {
-            "name": name,
-            "count": len(stocks),
-            "value": value,
-            "share": round(value / total_value * 100, 2),
-            "share_now": None if share_now is None else round(share_now, 2),
-            "share_prev": None if share_prev is None else round(share_prev, 2),
-            "share_delta": None if share_now is None else round(share_now - share_prev, 2),
-            "change_pct": round(sum(s["value"] * s["change_pct"] for s in stocks) / value, 2),
-            "pressure": round(sum(s["value"] * s["pressure"] for s in stocks) / value),
-            "rvol": round(today_cmp / (prev_cmp * progress), 2) if prev_cmp else None,
-            "up": sum(1 for s in stocks if s["change_pct"] > 0),
-            "down": sum(1 for s in stocks if s["change_pct"] < 0),
-            "inst_value": sum(inst_values) if inst_values else None,
-            "picks": [dict(s, reasons=pick_reasons(s)) for s in picks[:6]],
-            "stocks": stocks[:STOCKS_PER_SECTOR],
-        }
-        sector["signal"] = classify(sector)
-        sectors.append(sector)
-
-    if has_baseline:
-        sectors.sort(key=lambda s: s["share_delta"], reverse=True)
+    windows = []
+    try:
+        history = CACHE.get(f"tw:history:{quote_date}", 6 * 3600, lambda: load_history(quote_date, 10))
+    except NETWORK_ERRORS as exc:
+        history = []
+        notes.append(f"近 10 日成交讀不到（{exc}）")
+    for session in history:
+        values = session.get("values") or {}
+        closes = session.get("closes") or {}
+        today_cmp = sum(stock["value"] for code, stock in stocks_by_code.items() if values.get(code))
+        prev_cmp = sum(values[code] for code in stocks_by_code if values.get(code))
+        windows.append({
+            "date": session["date"],
+            "values": values,
+            "closes": closes,
+            "today": today_cmp,
+            "prev": prev_cmp,
+        })
+    if windows and not has_baseline:
+        base_date = windows[0]["date"]
+    if len(windows) < 10:
+        notes.append(f"近況只取得 {len(windows)} 個交易日，拉桿最長看到第 {len(windows) or 1} 日。")
     else:
-        sectors.sort(key=lambda s: s["change_pct"] * s["share"], reverse=True)
-    for sector in sectors:
-        for stock in sector["stocks"] + sector["picks"]:
-            stock.pop("prev_value", None)
+        notes.append("拉桿 1 到 10 日：今天的成交比重，減去那麼多個交易日前那一天的比重。盤中的今天還沒收完，天數愈短愈容易晃。")
 
-    all_stocks = [s for stocks in groups.values() for s in stocks]
+    theme_groups: dict[str, list[dict]] = {}
+    theme_as_of = ""
+    try:
+        theme_book = CACHE.get("tw:themes", 6 * 3600, load_themes)
+        theme_as_of = theme_book.get("as_of") or ""
+        for theme in theme_book.get("themes") or []:
+            members = []
+            for code, role in (theme.get("members") or {}).items():
+                stock = stocks_by_code.get(code)
+                if not stock:
+                    continue
+                members.append(dict(stock, role=role) if role else dict(stock))
+            if len(members) >= 2:
+                theme_groups[theme["name"]] = members
+        if theme_groups:
+            notes.append(
+                f"主題成員來自 shioaji-data（公開文件整理，資料日 {theme_as_of or '未標示'}）。"
+                "一檔股票可以同時屬於多個主題，主題比重加總會超過 100%。"
+            )
+    except NETWORK_ERRORS as exc:
+        notes.append(f"主題分類暫時讀不到，先看官方產業（{exc}）")
+    themes = build_groups(theme_groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
+    sectors = build_groups(groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
+
+    all_stocks = list(stocks_by_code.values())
     up_count = sum(1 for s in all_stocks if s["change_pct"] > 0)
     down_count = sum(1 for s in all_stocks if s["change_pct"] < 0)
     avg_pressure = (sum(s["value"] * s["pressure"] for s in all_stocks) / total_value) if total_value else 0.0
@@ -214,6 +315,10 @@ def build_tw_sectors() -> dict:
         "temperature": market_temperature(up_count, down_count, avg_pressure, inflow_n, outflow_n),
         "notes": notes,
         "sectors": sectors,
+        "themes": themes,
+        "theme_as_of": theme_as_of,
+        "history_days": len(windows),
+        "history_dates": [window["date"] for window in windows],
     }
 
 
