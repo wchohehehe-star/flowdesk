@@ -199,6 +199,46 @@ function renderFutures(target, futures) {
   ));
 }
 
+function renderSession(target, view) {
+  target.replaceChildren();
+  if (!view) return;
+  const night = view.night;
+  const range = view.range;
+  const index = view.index;
+  const openBox = el("div", "session-card");
+  openBox.append(el("h2", "", "開盤前"));
+  if (night) {
+    openBox.append(el("p", "", `台指期夜盤 ${night.date} 最後 ${night.last.toLocaleString("zh-Hant")}，${signed(night.change_pct, 2, "%")}。`));
+    openBox.append(el("p", "", `依這個漲跌推估，加權指數開盤約 ${signed(night.change_pct, 2, "%")}${night.estimate_open == null ? "" : `，約 ${night.estimate_open.toLocaleString("zh-Hant")} 點`}。`));
+  } else {
+    openBox.append(el("p", "muted", "台指期夜盤行情還沒讀到。"));
+  }
+  if (range && index) {
+    const points = Math.round(index.prev * range.sigma_pct / 100);
+    openBox.append(el("p", "", `近 ${range.days} 日波動推估，今天上下大約 ${range.sigma_pct.toFixed(2)}%，約 ${points.toLocaleString("zh-Hant")} 點。大約三分之二的交易日落在這個範圍。`));
+  } else if (range) {
+    openBox.append(el("p", "", `近 ${range.days} 日波動推估，今天上下大約 ${range.sigma_pct.toFixed(2)}%。`));
+  }
+  if (index && night) {
+    openBox.append(el("p", "muted", `實際開盤 ${signed(index.open_pct, 2, "%")}。夜盤只用來估開盤，估不出收盤會比開盤高還是低。`));
+  } else {
+    openBox.append(el("p", "muted", "夜盤只用來估開盤。上下區間只講幅度，不講方向。"));
+  }
+  const pathBox = el("div", "session-card");
+  pathBox.append(el("h2", "", "開盤後"));
+  if (index) {
+    pathBox.append(el("p", "", `加權指數 ${index.label}。開盤 ${index.open.toLocaleString("zh-Hant")}，現在 ${index.price.toLocaleString("zh-Hant")}，比開盤 ${signed(index.from_open_pct, 2, "%")}。`));
+    pathBox.append(el("p", "muted", `${index.date} ${index.time}`));
+  } else {
+    pathBox.append(el("p", "muted", "加權指數還沒讀到，開盤後的走勢先不判斷。"));
+  }
+  if (view.gap_up) {
+    pathBox.append(el("p", "", `開高的股票 ${view.gap_up} 檔：目前低於開盤 ${view.gap_up_below_open} 檔，高於開盤 ${view.gap_up_above_open} 檔。`));
+  }
+  pathBox.append(el("p", "muted", "這一格看的是已經發生的價格，開盤前不會先寫出走低或走高。"));
+  target.append(openBox, pathBox);
+}
+
 function renderTemp(target, temp) {
   target.replaceChildren();
   if (!temp) return;
@@ -563,6 +603,7 @@ function renderTw() {
   }
   renderTemp($("#tw-temp"), data.temperature);
   renderFutures($("#tw-temp"), data.futures);
+  renderSession($("#tw-session"), data.session_view);
   $("#tw-stats").replaceChildren(
     stat("行情", session),
     stat("全市場成交（估）", money(data.total_value)),

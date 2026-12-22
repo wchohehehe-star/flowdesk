@@ -12,8 +12,11 @@ from tw_data import (
     load_companies,
     load_inst_streaks,
     load_institutions,
+    latest_night_tx,
     load_futures,
     load_history,
+    load_index_quote,
+    load_index_range,
     load_live_quotes,
     load_themes,
 )
@@ -196,6 +199,70 @@ def build_groups(groups: dict[str, list[dict]], total_value: float, comparable_t
     return sectors
 
 
+def _path_label(open_pct: float, from_open_pct: float) -> str:
+    if open_pct >= 0.15:
+        head = "開高"
+    elif open_pct <= -0.15:
+        head = "開低"
+    else:
+        head = "平開"
+    if from_open_pct >= 0.15:
+        tail = "走高"
+    elif from_open_pct <= -0.15:
+        tail = "走低"
+    else:
+        tail = "在開盤附近"
+    return head + tail
+
+
+def build_session_view(quotes: dict[str, dict], notes: list[str]) -> dict:
+    view = {"night": None, "range": None, "index": None, "gap_up": 0, "gap_up_below_open": 0, "gap_up_above_open": 0}
+    try:
+        index = CACHE.get("tw:index", 45, load_index_quote)
+    except NETWORK_ERRORS as exc:
+        notes.append(f"加權指數暫時讀不到（{exc}）")
+        index = None
+    if index and index.get("open"):
+        open_pct = (index["open"] / index["prev"] - 1) * 100
+        from_open = (index["price"] / index["open"] - 1) * 100
+        view["index"] = {
+            "date": index["date"],
+            "time": index["time"],
+            "prev": round(index["prev"], 2),
+            "open": round(index["open"], 2),
+            "price": round(index["price"], 2),
+            "open_pct": round(open_pct, 2),
+            "from_open_pct": round(from_open, 2),
+            "label": _path_label(open_pct, from_open),
+        }
+    try:
+        night = CACHE.get("tw:night-tx", 600, latest_night_tx)
+    except NETWORK_ERRORS as exc:
+        notes.append(f"台指期夜盤暫時讀不到（{exc}）")
+        night = None
+    if night:
+        estimate = None
+        if index:
+            estimate = round(index["prev"] * (1 + night["change_pct"] / 100), 2)
+        view["night"] = {**night, "estimate_open": estimate}
+    try:
+        view["range"] = CACHE.get("tw:index-range", 6 * 3600, load_index_range)
+    except NETWORK_ERRORS as exc:
+        notes.append(f"當日區間暫時算不出來（{exc}）")
+    for quote in quotes.values():
+        open_price = quote.get("open")
+        prev = quote.get("prev")
+        price = quote.get("price")
+        if not open_price or not prev or open_price < prev * 1.0015:
+            continue
+        view["gap_up"] += 1
+        if price < open_price:
+            view["gap_up_below_open"] += 1
+        elif price > open_price:
+            view["gap_up_above_open"] += 1
+    return view
+
+
 def _futures_or_note(notes: list[str]) -> dict | None:
     try:
         return CACHE.get("tw:futures", 1800, load_futures)
@@ -323,6 +390,7 @@ def build_tw_sectors() -> dict:
         "down": down_count,
         "temperature": market_temperature(up_count, down_count, avg_pressure, inflow_n, outflow_n),
         "futures": _futures_or_note(notes),
+        "session_view": build_session_view(quotes, notes),
         "notes": notes,
         "sectors": sectors,
         "themes": themes,

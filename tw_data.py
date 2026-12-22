@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from statistics import pstdev
 
 from common import NETWORK_ERRORS, TW_TZ, fetch_json, parse_number
 
@@ -352,9 +355,11 @@ def load_live_quotes(companies: dict[str, dict]) -> tuple[dict[str, dict], str, 
                 continue
             high = parse_number(item.get("h")) or price
             low = parse_number(item.get("l")) or price
+            open_price = parse_number(item.get("o"))
             quotes[code] = {
                 "price": price,
                 "prev": prev,
+                "open": open_price if open_price > 0 else None,
                 "high": max(high, price),
                 "low": min(low, price),
                 "value": parse_number(item.get("v")) * 1000 * price,
@@ -385,9 +390,11 @@ def load_close_quotes() -> tuple[dict[str, dict], str, str, list[str]]:
                 continue
             high = parse_number(row.get("HighestPrice")) or close
             low = parse_number(row.get("LowestPrice")) or close
+            open_price = parse_number(row.get("OpeningPrice"))
             quotes[code] = {
                 "price": close,
                 "prev": prev,
+                "open": open_price if open_price > 0 else None,
                 "high": max(high, close),
                 "low": min(low, close) if low > 0 else close,
                 "value": value,
@@ -699,6 +706,97 @@ def _futures_pick(rows: list[dict], contract: str) -> dict | None:
                 "trade_net": int(parse_number(row.get("TradingVolume(Net)"))),
             }
     return None
+
+
+def load_index_quote() -> dict:
+    payload = fetch_json(MIS_URL + "tse_t00.tw", timeout=8)
+    item = (payload.get("msgArray") or [{}])[0]
+    prev = parse_number(item.get("y"))
+    price = _mis_price(item)
+    open_price = parse_number(item.get("o"))
+    if prev <= 0 or price <= 0:
+        raise RuntimeError("加權指數讀不到")
+    stamp = str(item.get("d") or "")
+    return {
+        "date": compact_to_iso(stamp) if len(stamp) == 8 else stamp,
+        "time": str(item.get("t") or ""),
+        "prev": prev,
+        "open": open_price if open_price > 0 else None,
+        "high": parse_number(item.get("h")) or price,
+        "low": parse_number(item.get("l")) or price,
+        "price": price,
+    }
+
+
+def _post_text(url: str, fields: dict, timeout: float = 30) -> str:
+    body = urllib.parse.urlencode(fields).encode()
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={"User-Agent": "Mozilla/5.0 (flowdesk)", "Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read().decode("utf-8", "ignore")
+
+
+def load_night_tx(day: date) -> dict | None:
+    """Front-month TX night session attributed to this trading day."""
+    html = _post_text(
+        "https://www.taifex.com.tw/cht/3/futDailyMarketReport",
+        {
+            "queryType": "2",
+            "marketCode": "1",
+            "commodity_id": "TX",
+            "queryDate": f"{day.year}/{day.month:02d}/{day.day:02d}",
+        },
+    )
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+    if "盤後交易時段行情" not in text:
+        return None
+    match = re.search(
+        r"TX\s+(\d{6})\s+([0-9,]+)\s+([0-9,]+)\s+([0-9,]+)\s+([0-9,]+)\s+\S*?(-?[0-9,.]+)\s+\S*?(-?[0-9.]+)%",
+        text,
+    )
+    if not match:
+        return None
+    last = parse_number(match.group(5))
+    if last <= 0:
+        return None
+    return {
+        "date": day.isoformat(),
+        "month": match.group(1),
+        "open": parse_number(match.group(2)),
+        "last": last,
+        "change": parse_number(match.group(6)),
+        "change_pct": parse_number(match.group(7)),
+    }
+
+
+def latest_night_tx(start: date | None = None) -> dict | None:
+    day = start or datetime.now(TW_TZ).date()
+    for candidate in recent_days(8, day):
+        if candidate.weekday() >= 5:
+            continue
+        try:
+            row = load_night_tx(candidate)
+        except NETWORK_ERRORS:
+            row = None
+        if row:
+            return row
+    return None
+
+
+def load_index_range() -> dict:
+    """One-day move from the last 20 sessions of the TAIEX. About two thirds of days fall inside it."""
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII?range=3mo&interval=1d"
+    result = fetch_json(url, timeout=15)["chart"]["result"][0]
+    closes = [price for price in result["indicators"]["quote"][0]["close"] if price]
+    returns = [(closes[i] / closes[i - 1] - 1) * 100 for i in range(1, len(closes)) if closes[i - 1] > 0]
+    sample = returns[-20:]
+    if len(sample) < 10:
+        raise RuntimeError("加權指數歷史不夠，算不出當日區間")
+    sigma = pstdev(sample)
+    return {"days": len(sample), "sigma_pct": round(sigma, 2)}
 
 
 def load_futures() -> dict:
