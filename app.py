@@ -13,7 +13,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from tw_brokers import get_broker_report, get_broker_scan, get_special_monitor, get_stock_chart, start_broker_warmer
+from tw_brokers import get_broker_report, get_broker_scan, get_special_monitor, get_stock_chart
 from tw_screen import get_report
 from tw_sectors import get_tw_sectors
 from us_sectors import get_us_sectors
@@ -274,8 +274,6 @@ def main():
         return
     mode = "已啟用密碼登入" if PASSWORD else "本機模式（不需密碼）"
     print(f"flowdesk 在 {url}（{mode}）")
-    if os.environ.get("FLOWDESK_NO_WARMER") != "1":
-        start_broker_warmer()
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:

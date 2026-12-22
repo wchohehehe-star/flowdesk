@@ -1,7 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 
 const ENDPOINTS = { tw: "/api/tw/sectors", us: "/api/us/sectors", screen: "/api/flow" };
-const AUTO_REFRESH_MS = { tw: 60_000, us: 300_000 };
 const SIGNAL_LABEL = { inflow: "資金移入", outflow: "資金移出", neutral: "持平" };
 
 const state = {
@@ -521,7 +520,7 @@ function renderUs() {
   if (!data) return;
   const w = state.usWindow;
   const bench = data.benchmark;
-  $("#headline").textContent = `美股資料到 ${data.last_day}（美東），${data.live ? "盤中、每 5 分鐘更新" : "目前休市"}。以 SPY 當大盤比較。`;
+  $("#headline").textContent = `美股資料到 ${data.last_day}（美東），${data.live ? "盤中，按重新整理才更新" : "目前休市"}。以 SPY 當大盤比較。`;
   renderTemp($("#us-temp"), data.temperature);
   $("#us-stats").replaceChildren(
     stat("資料日（美東）", data.last_day || "—"),
@@ -875,7 +874,7 @@ function renderLive() {
   const badge = $("#live");
   const live = Boolean(data && data.live);
   badge.hidden = !live;
-  badge.textContent = live ? `盤中自動更新 · ${data.generated_at.slice(11, 16)}` : "";
+  badge.textContent = live ? `盤中 · 資料時間 ${data.generated_at.slice(11, 16)}` : "";
 }
 
 async function load(view, quiet = false) {
@@ -976,16 +975,5 @@ for (const chip of document.querySelectorAll(".subtabs .chip")) {
   });
 }
 $("#refresh").addEventListener("click", () => load(state.view));
-
-for (const [view, interval] of Object.entries(AUTO_REFRESH_MS)) {
-  setInterval(() => {
-    const data = state.data[view];
-    if (view === state.view && data && data.live && document.visibilityState === "visible") load(view, true);
-  }, interval);
-}
-document.addEventListener("visibilitychange", () => {
-  const data = state.data[state.view];
-  if (document.visibilityState === "visible" && data && data.live) load(state.view, true);
-});
 
 show("tw");

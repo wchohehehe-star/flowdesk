@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import threading
-import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -585,20 +583,6 @@ def build_broker_scan(limit: int = 12) -> dict:
 
 def get_broker_scan() -> dict:
     return CACHE.get("tw:brokers:scan:v5y5", 900, lambda: build_broker_scan(limit=12))
-
-
-def start_broker_warmer() -> None:
-    """Pre-build the (slow) auto-scan in the background so the first click is instant."""
-
-    def _loop() -> None:
-        while True:
-            try:
-                CACHE.get("tw:brokers:scan:v5y5", 0, lambda: build_broker_scan(limit=12))
-            except Exception:
-                pass
-            time.sleep(720)
-
-    threading.Thread(target=_loop, name="broker-warmer", daemon=True).start()
 
 
 SPECIAL_FILE = Path(__file__).resolve().parent / "special_brokers.json"
