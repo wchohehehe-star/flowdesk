@@ -48,10 +48,12 @@ def _fetch_price_series(code: str) -> tuple[str, list[dict]]:
                     o, c = quote["open"][i], quote["close"][i]
                     if o is None or c is None or o <= 0 or c <= 0:
                         continue
+                    low = quote["low"][i]
                     bars.append({
                         "date": datetime.fromtimestamp(ts, tz).strftime("%Y/%m/%d"),
                         "open": float(o),
                         "close": float(c),
+                        "low": float(low) if low else min(float(o), float(c)),
                     })
                 if bars:
                     name = meta.get("shortName") or meta.get("longName") or code
@@ -588,6 +590,55 @@ def get_broker_scan() -> dict:
 SPECIAL_FILE = Path(__file__).resolve().parent / "special_brokers.json"
 
 
+def _bar_low(bar: dict) -> float:
+    return bar.get("low") or min(bar["open"], bar["close"])
+
+
+def _swing_low(bars: list[dict], lookback: int = 60) -> float | None:
+    """Nearest prior trough still under the latest close."""
+    window = bars[-lookback:]
+    if len(window) < 5:
+        return None
+    close = bars[-1]["close"]
+    troughs = []
+    for index in range(1, len(window) - 1):
+        low = _bar_low(window[index])
+        if low <= _bar_low(window[index - 1]) and low <= _bar_low(window[index + 1]) and low < close:
+            troughs.append(low)
+    return round(max(troughs), 2) if troughs else None
+
+
+def _entry_floor(bars: list[dict], signal_date: str) -> tuple[float | None, int]:
+    if not signal_date:
+        return None, 0
+    lows = []
+    started = False
+    for bar in bars:
+        if bar["date"] == signal_date:
+            started = True
+        if started:
+            lows.append(_bar_low(bar))
+    if not lows:
+        return None, 0
+    return round(min(lows), 2), len(lows)
+
+
+def _support_level(bars: list[dict], signal_date: str = "") -> tuple[float | None, str]:
+    """One price for a short-term follow: the low since the broker bought, or the prior trough."""
+    if not bars:
+        return None, ""
+    close = bars[-1]["close"]
+    floor, sessions = _entry_floor(bars, signal_date)
+    swing = _swing_low(bars)
+    if floor is not None and floor < close and sessions > 1:
+        return floor, "進場後低點"
+    if swing is not None:
+        return swing, "前一個轉折低點"
+    if floor is not None and floor < close:
+        return floor, "進場後低點"
+    return None, ""
+
+
 def _bars_for(code: str, cache: dict) -> list[dict]:
     if code not in cache:
         try:
@@ -675,6 +726,7 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str, bars_cache: dict, 
     wins, seen = _recent_events(rows, bars, bench, int(thresh))
     recent_ok = seen < 3 or wins >= 2
     still_early = gain is not None and days_later is not None and days_later <= 3 and gain < 4
+    support, support_kind = _support_level(bars, signal_date if signal_rank >= 2 else "")
     followable = signal_rank >= 2 and still_early and recent_ok
     if signal_rank >= 2 and not recent_ok:
         signal = "近期失效"
@@ -700,6 +752,8 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str, bars_cache: dict, 
         "recent_wins": wins,
         "recent_seen": seen,
         "signal_date": signal_date,
+        "support": support,
+        "support_kind": support_kind,
     }
 
 
@@ -747,7 +801,7 @@ def build_special_monitor() -> dict:
 
 
 def get_special_monitor() -> dict:
-    return CACHE.get("tw:brokers:monitor:v3", 300, build_special_monitor)
+    return CACHE.get("tw:brokers:monitor:v4", 300, build_special_monitor)
 
 
 def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "") -> dict:
@@ -771,10 +825,12 @@ def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "
                 "date": bar["date"],
                 "open": round(bar["open"], 2),
                 "close": round(bar["close"], 2),
+                "low": round(_bar_low(bar), 2),
                 "net": net_by_date.get(bar["date"], 0),
             }
             for bar in recent
         ]
+        support, support_kind = _support_level(recent)
         closes = [p["close"] for p in points]
         last_close = closes[-1] if closes else 0
         prev_close = closes[-2] if len(closes) >= 2 else last_close
@@ -788,8 +844,10 @@ def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "
             "change_pct": chg_pct,
             "high": max(closes) if closes else 0,
             "low": min(closes) if closes else 0,
+            "support": support,
+            "support_kind": support_kind,
             "points": points,
         }
 
-    key = f"tw:chart:{clean}:{b}:{bhid}"
+    key = f"tw:chart:{clean}:{b}:{bhid}:v2"
     return CACHE.get(key, 300, _build)

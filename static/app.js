@@ -280,7 +280,10 @@ function renderChartSvg(data, startIdx = 0, endIdx = null) {
   const padL = 56, padR = 16, padT = 16, priceH = 165, gap = 36, barH = 85;
   const plotW = W - padL - padR;
   const closes = pts.map((p) => p.close);
-  const minP = Math.min(...closes), maxP = Math.max(...closes);
+  const support = data.support;
+  const supportInView = support != null && support < Math.max(...closes) && support > Math.min(...closes) * 0.9;
+  const minP = Math.min(...closes, supportInView ? support : Infinity);
+  const maxP = Math.max(...closes);
   const spanP = maxP - minP || 1;
   const xAt = (i) => padL + (i / (pts.length - 1)) * plotW;
   const yPrice = (v) => padT + (1 - (v - minP) / spanP) * priceH;
@@ -327,6 +330,8 @@ function renderChartSvg(data, startIdx = 0, endIdx = null) {
     <text x="${padL - 6}" y="${padT + priceH}" text-anchor="end" font-size="11" fill="#6b5e4e">${minP.toFixed(1)}</text>
     <path d="${areaD}" fill="${stroke}" opacity="0.08" />
     <path d="${lineD}" fill="none" stroke="${stroke}" stroke-width="2" />
+    ${supportInView ? `<line x1="${padL}" y1="${yPrice(support).toFixed(1)}" x2="${W - padR}" y2="${yPrice(support).toFixed(1)}" stroke="#8a4b08" stroke-dasharray="5,4" />
+    <text x="${W - padR}" y="${(yPrice(support) - 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#8a4b08">支撐 ${support}</text>` : ""}
     <text x="${padL}" y="${padT + priceH + 14}" font-size="11" fill="#6b5e4e">${pts[0].date}</text>
     <text x="${W - padR}" y="${padT + priceH + 14}" text-anchor="end" font-size="11" fill="#6b5e4e">${pts[pts.length - 1].date}</text>
     ${brokerSvg}
@@ -349,6 +354,7 @@ function mountInteractiveChart(data) {
     const closes = slice.map((p) => p.close);
     $("#chart-stats").replaceChildren(
       stat("最新收盤", `${data.last_close} 元`),
+      stat("短線支撐", data.support == null ? "—" : `${data.support} 元`),
       stat("單日漲跌", signed(data.change_pct, 2, "%")),
       stat(`區間最高(${slice.length}日)`, `${Math.max(...closes)} 元`),
       stat(`區間最低(${slice.length}日)`, `${Math.min(...closes)} 元`)
@@ -438,7 +444,9 @@ async function openStockChart(code, brokerInfo) {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || "無法載入圖表");
     $("#chart-title").textContent = `${data.code} ${data.name}`;
-    $("#chart-sub").textContent = data.has_broker ? `近約 3 年股價 ＋ ${data.broker} 買賣超對照` : "近約 3 年股價走勢";
+    $("#chart-sub").textContent = data.support == null
+      ? (data.has_broker ? `近約 3 年股價 ＋ ${data.broker} 買賣超對照` : "近約 3 年股價走勢")
+      : `短線支撐 ${data.support} 元，${data.support_kind}。跌破就不要再跟這一次。`;
     $("#chart-body").replaceChildren(mountInteractiveChart(data));
   } catch (err) {
     $("#chart-body").replaceChildren(el("p", "muted", `載入失敗：${err.message}`));
@@ -1002,7 +1010,11 @@ function renderBrokerMonitor(data) {
     $("#broker-table").replaceChildren();
     return;
   }
-  $("#headline").textContent = `黃金配對監控（已累積掃描 ${data.scanned_stocks} 檔中型股，追蹤 ${data.total_pairs} 組配對）：目前有 ${data.active_count} 組可以跟，股價還沒跑掉、最近幾次也還有效。`;
+  const followable = data.pairs.filter((row) => row.followable && row.support != null);
+  const supportLine = followable.length
+    ? `可以跟的支撐：${followable.map((row) => `${row.code} ${row.support} 元（${row.support_kind}）`).join("、")}。跌破這次低點就不要再跟。`
+    : "目前沒有可以跟的配對。";
+  $("#headline").textContent = `黃金配對監控（已累積掃描 ${data.scanned_stocks} 檔中型股，追蹤 ${data.total_pairs} 組配對）：目前有 ${data.active_count} 組可以跟。${supportLine}`;
   $("#broker-stats").replaceChildren(
     stat("累積已掃", `${data.scanned_stocks} 檔`),
     stat("黃金配對", `${data.total_pairs} 組`),
@@ -1019,6 +1031,7 @@ function renderBrokerMonitor(data) {
         { label: "近3日淨買", num: true, tone: (r) => r.recent_3d, render: (r) => `${r.recent_3d > 0 ? "+" : ""}${r.recent_3d.toLocaleString("zh-Hant")} 張` },
         { label: "進場後", num: true, tone: (r) => r.gain_since, render: (r) => (r.gain_since == null ? "—" : signed(r.gain_since, 2, "%")) },
         { label: "距進場", num: true, render: (r) => (r.days_later == null ? "—" : `${r.days_later} 日`) },
+        { label: "支撐", num: true, render: (r) => (r.support == null ? "—" : `${r.support}（${r.support_kind}）`) },
         { label: "近3次", render: (r) => (r.recent_seen ? `${r.recent_wins}/${r.recent_seen}` : "—") },
         { label: "沉寂間隔", num: true, tone: (r) => (r.quiet_gap || 0) - 15, render: (r) => (r.quiet_gap == null ? "—" : `${r.quiet_gap} 日`) },
         { label: "5年出沒", render: (r) => (r.buy_days_5y == null ? "—" : `${r.buy_days_5y}天 · 均沉${r.avg_gap ?? "—"}日`) },
