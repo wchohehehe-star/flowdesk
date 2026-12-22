@@ -11,7 +11,8 @@ from common import CACHE, NETWORK_ERRORS, TW_TZ, fetch_json
 
 CACHE_SECONDS = 300
 BENCHMARK = "SPY"
-WINDOWS = (1, 5, 20)
+WINDOWS = tuple(range(1, 11))
+RETURN_WINDOWS = WINDOWS + (20,)
 INFLOW_CMF = 0.05
 
 SECTORS = [
@@ -27,6 +28,36 @@ SECTORS = [
     ("XLB", "原物料", ["LIN", "SHW", "APD", "ECL", "FCX", "NEM", "DOW"]),
     ("XLRE", "房地產", ["PLD", "AMT", "EQIX", "WELL", "SPG", "O", "PSA"]),
     ("XLU", "公用事業", ["NEE", "SO", "DUK", "CEG", "VST", "AEP", "SRE"]),
+]
+
+# Finer industry ETFs. A stock can sit in more than one group.
+FINE = [
+    ("SMH", "半導體", ["NVDA", "TSM", "AVGO", "AMD", "ASML", "MU", "AMAT", "LRCX", "QCOM", "INTC"]),
+    ("IGV", "軟體", ["MSFT", "ORCL", "CRM", "ADBE", "NOW", "INTU", "PANW", "SNPS", "CDNS", "ADSK"]),
+    ("SKYY", "雲端", ["AMZN", "MSFT", "GOOGL", "NET", "SNOW", "DDOG", "MDB", "ESTC", "TEAM", "ZS"]),
+    ("CIBR", "資安", ["CRWD", "PANW", "FTNT", "ZS", "OKTA", "NET", "S", "CYBR", "QLYS", "TENB"]),
+    ("FDN", "網路平台", ["META", "GOOGL", "AMZN", "NFLX", "BKNG", "ABNB", "UBER", "DASH", "SHOP", "MELI"]),
+    ("AIQ", "人工智慧", ["NVDA", "MSFT", "GOOGL", "AMZN", "META", "AVGO", "PLTR", "AMD", "ORCL", "CRM"]),
+    ("BOTZ", "機器人", ["ISRG", "NVDA", "ABBNY", "ROK", "TER", "PATH", "CGNX", "SYM", "DE", "EMR"]),
+    ("XBI", "生技", ["VRTX", "REGN", "AMGN", "GILD", "BIIB", "MRNA", "ALNY", "BMRN", "INCY", "EXEL"]),
+    ("IHI", "醫療器材", ["ISRG", "ABT", "SYK", "BSX", "MDT", "EW", "DXCM", "IDXX", "ZBH", "BDX"]),
+    ("ITA", "國防航太", ["GE", "RTX", "LMT", "NOC", "GD", "BA", "LHX", "HWM", "TDG", "AXON"]),
+    ("KRE", "區域銀行", ["FITB", "HBAN", "RF", "CFG", "KEY", "MTB", "TFC", "WAL", "ZION", "CMA"]),
+    ("KIE", "保險", ["BRK-B", "PGR", "CB", "TRV", "ALL", "AIG", "MET", "AFL", "PRU", "HIG"]),
+    ("ITB", "住宅營建", ["DHI", "LEN", "NVR", "PHM", "TOL", "BLDR", "SHW", "HD", "LOW", "MAS"]),
+    ("XRT", "零售", ["AMZN", "WMT", "COST", "TGT", "HD", "LOW", "TJX", "ROST", "DG", "BBY"]),
+    ("IYT", "運輸", ["UNP", "UPS", "CSX", "NSC", "FDX", "ODFL", "DAL", "UAL", "JBHT", "CHRW"]),
+    ("JETS", "航空", ["DAL", "UAL", "AAL", "LUV", "ALK", "JBLU", "SKYW", "CPA", "RYAAY", "BA"]),
+    ("XME", "金屬礦業", ["FCX", "NEM", "STLD", "NUE", "CLF", "AA", "SCCO", "MP", "RGLD", "HL"]),
+    ("GDX", "金礦", ["NEM", "GOLD", "AEM", "WPM", "FNV", "KGC", "AU", "GFI", "AGI", "RGLD"]),
+    ("COPX", "銅礦", ["FCX", "SCCO", "TECK", "BHP", "RIO", "AA", "HBM", "ERO", "IE", "TGB"]),
+    ("TAN", "太陽能", ["FSLR", "ENPH", "SEDG", "RUN", "NXT", "ARRY", "CSIQ", "JKS", "DQ", "SHLS"]),
+    ("URA", "鈾與核能", ["CCJ", "NXE", "UEC", "LEU", "OKLO", "SMR", "BWXT", "DNN", "UUUU", "URG"]),
+    ("LIT", "鋰電池", ["ALB", "SQM", "TSLA", "ENS", "LAC", "SGML", "QS", "ENVX", "SLI", "FLNC"]),
+    ("XOP", "油氣探勘", ["COP", "EOG", "OXY", "DVN", "FANG", "APA", "CTRA", "OVV", "EQT", "SM"]),
+    ("OIH", "油服", ["SLB", "HAL", "BKR", "NOV", "FTI", "WFRD", "LBRT", "HP", "RIG", "PTEN"]),
+    ("PAVE", "基礎建設", ["CAT", "DE", "URI", "VMC", "MLM", "PWR", "ETN", "PH", "EME", "J"]),
+    ("GRID", "電網設備", ["ETN", "PWR", "HUBB", "AME", "EMR", "ROK", "ABBNY", "NVT", "GNRC", "VRT"]),
 ]
 
 
@@ -81,7 +112,7 @@ def window_stats(bars: list[tuple], n: int) -> dict | None:
 
 def symbol_metrics(symbol: str, data: dict, bench_ret20: float | None) -> dict:
     bars = data["bars"]
-    stats = {n: window_stats(bars, n) for n in WINDOWS}
+    stats = {n: window_stats(bars, n) for n in RETURN_WINDOWS}
     volumes = [bar[4] for bar in bars[-21:-1]]
     avg_volume = sum(volumes) / len(volumes) if volumes else 0
     ret20 = stats[20]["ret"] if stats[20] else None
@@ -92,12 +123,62 @@ def symbol_metrics(symbol: str, data: dict, bench_ret20: float | None) -> dict:
         "rvol": round(bars[-1][4] / avg_volume, 2) if avg_volume else None,
         "rs20": round(ret20 - bench_ret20, 2) if ret20 is not None and bench_ret20 is not None else None,
     }
-    for n in WINDOWS:
+    for n in RETURN_WINDOWS:
         s = stats[n]
         row[f"ret{n}"] = round(s["ret"], 2) if s else None
         row[f"cmf{n}"] = round(s["cmf"], 3) if s else None
         row[f"flow{n}"] = round(s["flow"]) if s else None
         row[f"dollars{n}"] = round(s["dollars"]) if s else None
+    return row
+
+
+def dollar_volume(bar: tuple) -> float:
+    _, high, low, close, volume = bar
+    return volume * (high + low + close) / 3
+
+
+def daily_pressure(bars: list[tuple], n: int = 10) -> list[float]:
+    path = []
+    for _, high, low, close, _volume in bars[-n:]:
+        mfm = ((close - low) - (high - close)) / (high - low) if high > low else 0.0
+        path.append(round(mfm, 3))
+    return path
+
+
+def share_windows(bars: list[tuple], spy_bars: list[tuple]) -> tuple[list, list]:
+    spy = {stamp: dollar_volume((stamp, high, low, close, volume)) for stamp, high, low, close, volume in spy_bars}
+    shares = []
+    for stamp, high, low, close, volume in bars:
+        base = spy.get(stamp)
+        if not base:
+            continue
+        shares.append(dollar_volume((stamp, high, low, close, volume)) / base * 100)
+    if not shares:
+        return [], []
+    today = shares[-1]
+    deltas = []
+    path = []
+    for n in WINDOWS:
+        if len(shares) <= n:
+            deltas.append(None)
+            path.append(None)
+            continue
+        earlier = shares[-1 - n]
+        deltas.append(round(today - earlier, 2))
+        path.append(round(earlier, 2))
+    return deltas, path
+
+
+def attach_flow(row: dict, bars: list[tuple], spy_bars: list[tuple]) -> dict:
+    deltas, path = share_windows(bars, spy_bars)
+    row["share_deltas"] = deltas
+    row["share_path"] = path
+    row["cmf_path"] = daily_pressure(bars, 10)
+    row["share"] = None
+    if bars and spy_bars:
+        spy_last = dollar_volume(spy_bars[-1])
+        if spy_last:
+            row["share"] = round(dollar_volume(bars[-1]) / spy_last * 100, 2)
     return row
 
 
@@ -142,8 +223,11 @@ def market_clock(sample: dict) -> tuple[str | None, bool]:
 
 
 def build_us_sectors() -> dict:
-    symbols = [BENCHMARK] + [etf for etf, _, _ in SECTORS]
-    for _, _, holdings in SECTORS:
+    groups = SECTORS + FINE
+    symbols = [BENCHMARK]
+    for etf, _, holdings in groups:
+        if etf not in symbols:
+            symbols.append(etf)
         symbols += [s for s in holdings if s not in symbols]
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = dict(zip(symbols, pool.map(_safe_fetch, symbols)))
@@ -157,19 +241,26 @@ def build_us_sectors() -> dict:
     bench["rs20"] = 0.0
     metrics = {s: symbol_metrics(s, d, bench_ret20) for s, d in data.items()}
 
-    sectors = []
-    for etf, label, holdings in SECTORS:
-        if etf not in metrics:
-            continue
-        row = dict(metrics[etf], label=label)
-        row["signal"] = us_signal(row)
-        stocks = [metrics[s] for s in holdings if s in metrics]
-        stocks.sort(key=lambda s: s.get("cmf5") or 0, reverse=True)
-        picks = [dict(s, reasons=us_reasons(s)) for s in stocks if is_us_pick(s)]
-        row["stocks"] = stocks
-        row["picks"] = picks[:5]
-        sectors.append(row)
-    sectors.sort(key=lambda s: s.get("cmf5") or 0, reverse=True)
+    spy_bars = data[BENCHMARK]["bars"]
+
+    def pack(group_list):
+        packed = []
+        for etf, label, holdings in group_list:
+            if etf not in metrics or etf not in data:
+                continue
+            row = attach_flow(dict(metrics[etf], label=label), data[etf]["bars"], spy_bars)
+            row["signal"] = us_signal(row)
+            stocks = [metrics[s] for s in holdings if s in metrics]
+            stocks.sort(key=lambda s: s.get("cmf5") or 0, reverse=True)
+            picks = [dict(s, reasons=us_reasons(s)) for s in stocks if is_us_pick(s)]
+            row["stocks"] = stocks
+            row["picks"] = picks[:5]
+            packed.append(row)
+        packed.sort(key=lambda s: s.get("cmf5") or 0, reverse=True)
+        return packed
+
+    sectors = pack(SECTORS)
+    fine = pack(FINE)
 
     last_day, live = market_clock(data[BENCHMARK])
     notes = [f"這幾檔沒讀到：{', '.join(failed)}"] if failed else []
@@ -198,6 +289,8 @@ def build_us_sectors() -> dict:
         "temperature": {"score": t_score, "label": t_label, "advice": t_advice},
         "notes": notes,
         "sectors": sectors,
+        "fine": fine,
+        "history_days": 10,
     }
 
 

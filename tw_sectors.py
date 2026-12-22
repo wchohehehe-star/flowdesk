@@ -12,6 +12,7 @@ from tw_data import (
     load_companies,
     load_inst_streaks,
     load_institutions,
+    load_history,
     load_live_quotes,
     load_themes,
 )
@@ -90,12 +91,16 @@ def is_pick(stock: dict) -> bool:
     )
 
 
-def classify(sector: dict) -> str:
-    delta = sector["share_delta"]
+def classify(sector: dict, days: int = 1) -> str:
+    deltas = sector.get("share_deltas") or []
+    returns = sector.get("window_returns") or []
+    delta = deltas[days - 1] if len(deltas) >= days else sector["share_delta"]
+    change = returns[days - 1] if len(returns) >= days and returns[days - 1] is not None else sector["change_pct"]
+    threshold = SHIFT_THRESHOLD * days
     if delta is not None:
-        if delta >= SHIFT_THRESHOLD and sector["change_pct"] > 0:
+        if delta >= threshold and change > 0:
             return "inflow"
-        if delta <= -SHIFT_THRESHOLD and sector["change_pct"] < 0:
+        if delta <= -threshold and change < 0:
             return "outflow"
         return "neutral"
     if sector["change_pct"] > 1 and sector["pressure"] > 20:
@@ -103,6 +108,30 @@ def classify(sector: dict) -> str:
     if sector["change_pct"] < -1 and sector["pressure"] < -20:
         return "outflow"
     return "neutral"
+
+
+def window_metrics(stocks: list[dict], windows: list[dict]) -> tuple[list, list, list]:
+    deltas, returns, path = [], [], []
+    for window in windows:
+        members = [s for s in stocks if window["values"].get(s["code"])]
+        if not members or window["today"] <= 0 or window["prev"] <= 0:
+            deltas.append(None)
+            returns.append(None)
+            path.append(None)
+            continue
+        share_now = sum(s["value"] for s in members) / window["today"] * 100
+        share_prev = sum(window["values"][s["code"]] for s in members) / window["prev"] * 100
+        deltas.append(round(share_now - share_prev, 2))
+        day_value = sum(window["values"].get(s["code"], 0) for s in stocks)
+        path.append(round(day_value / window["prev"] * 100, 2))
+        weighted = []
+        for stock in members:
+            close = window["closes"].get(stock["code"])
+            if close:
+                weighted.append(((stock["price"] / close - 1) * 100, stock["value"]))
+        weight = sum(item[1] for item in weighted)
+        returns.append(round(sum(ret * value for ret, value in weighted) / weight, 2) if weight else None)
+    return deltas, returns, path
 
 
 def summarize_group(
@@ -113,6 +142,7 @@ def summarize_group(
     comparable_prev: float,
     has_baseline: bool,
     progress: float,
+    windows: list[dict] | None = None,
 ) -> dict | None:
     value = sum(s["value"] for s in stocks)
     if value <= 0:
@@ -125,6 +155,7 @@ def summarize_group(
     stocks = sorted(stocks, key=lambda s: s["value"], reverse=True)
     picks = [s for s in stocks if is_pick(s)]
     picks.sort(key=lambda s: ((s["rvol"] or 1.0) * s["value"]), reverse=True)
+    deltas, returns, path = window_metrics(stocks, windows or [])
     sector = {
         "name": name,
         "count": len(stocks),
@@ -133,6 +164,9 @@ def summarize_group(
         "share_now": None if share_now is None else round(share_now, 2),
         "share_prev": None if share_prev is None else round(share_prev, 2),
         "share_delta": None if share_now is None else round(share_now - share_prev, 2),
+        "share_deltas": deltas,
+        "window_returns": returns,
+        "share_path": path,
         "change_pct": round(sum(s["value"] * s["change_pct"] for s in stocks) / value, 2),
         "pressure": round(sum(s["value"] * s["pressure"] for s in stocks) / value),
         "rvol": round(today_cmp / (prev_cmp * progress), 2) if prev_cmp else None,
@@ -148,10 +182,10 @@ def summarize_group(
     return sector
 
 
-def build_groups(groups: dict[str, list[dict]], total_value: float, comparable_today: float, comparable_prev: float, has_baseline: bool, progress: float) -> list[dict]:
+def build_groups(groups: dict[str, list[dict]], total_value: float, comparable_today: float, comparable_prev: float, has_baseline: bool, progress: float, windows: list[dict] | None = None) -> list[dict]:
     sectors = []
     for name, stocks in groups.items():
-        sector = summarize_group(name, stocks, total_value, comparable_today, comparable_prev, has_baseline, progress)
+        sector = summarize_group(name, stocks, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
         if sector:
             sectors.append(sector)
     if has_baseline:
@@ -210,6 +244,31 @@ def build_tw_sectors() -> dict:
     comparable_prev = sum(s["prev_value"] for s in stocks_by_code.values() if s["prev_value"])
     has_baseline = comparable_today > 0 and comparable_prev > 0
 
+    windows = []
+    try:
+        history = CACHE.get(f"tw:history:{quote_date}", 6 * 3600, lambda: load_history(quote_date, 10))
+    except NETWORK_ERRORS as exc:
+        history = []
+        notes.append(f"近 10 日成交讀不到（{exc}）")
+    for session in history:
+        values = session.get("values") or {}
+        closes = session.get("closes") or {}
+        today_cmp = sum(stock["value"] for code, stock in stocks_by_code.items() if values.get(code))
+        prev_cmp = sum(values[code] for code in stocks_by_code if values.get(code))
+        windows.append({
+            "date": session["date"],
+            "values": values,
+            "closes": closes,
+            "today": today_cmp,
+            "prev": prev_cmp,
+        })
+    if windows and not has_baseline:
+        base_date = windows[0]["date"]
+    if len(windows) < 10:
+        notes.append(f"近況只取得 {len(windows)} 個交易日，拉桿最長看到第 {len(windows) or 1} 日。")
+    else:
+        notes.append("拉桿 1 到 10 日：今天的成交比重，減去那麼多個交易日前那一天的比重。盤中的今天還沒收完，天數愈短愈容易晃。")
+
     theme_groups: dict[str, list[dict]] = {}
     theme_as_of = ""
     try:
@@ -231,8 +290,8 @@ def build_tw_sectors() -> dict:
             )
     except NETWORK_ERRORS as exc:
         notes.append(f"主題分類暫時讀不到，先看官方產業（{exc}）")
-    themes = build_groups(theme_groups, total_value, comparable_today, comparable_prev, has_baseline, progress)
-    sectors = build_groups(groups, total_value, comparable_today, comparable_prev, has_baseline, progress)
+    themes = build_groups(theme_groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
+    sectors = build_groups(groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
 
     all_stocks = list(stocks_by_code.values())
     up_count = sum(1 for s in all_stocks if s["change_pct"] > 0)
@@ -258,6 +317,8 @@ def build_tw_sectors() -> dict:
         "sectors": sectors,
         "themes": themes,
         "theme_as_of": theme_as_of,
+        "history_days": len(windows),
+        "history_dates": [window["date"] for window in windows],
     }
 
 

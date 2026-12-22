@@ -43,6 +43,11 @@
         <button type="button" class="chip active" data-group="theme">主題</button>
         <button type="button" class="chip" data-group="industry">官方產業</button>
       </div>
+      <div class="windows" id="tw-days">
+        <span>回看</span>
+        <input id="tw-day-slider" type="range" min="1" max="10" value="1" step="1">
+        <strong id="tw-day-label">近 1 日</strong>
+      </div>
       <p class="explain" id="tw-explain">長條是成交金額比重比上一交易日的變化。往右、紅色是資金移入；往左、綠色是資金移出。點一列看這個主題裡的股票。</p>
       <div class="flow-chart" id="tw-flow"></div>
       <div class="map" id="tw-map"></div>
@@ -57,13 +62,17 @@
     <section id="view-us" class="view" hidden>
       <div class="temp-bar" id="us-temp"></div>
       <div class="stats" id="us-stats"></div>
-      <div class="windows" id="us-windows">
-        <span>資金流期間</span>
-        <button type="button" class="chip" data-window="1">1 日</button>
-        <button type="button" class="chip active" data-window="5">5 日</button>
-        <button type="button" class="chip" data-window="20">20 日</button>
+      <div class="windows" id="us-groups">
+        <span>分類</span>
+        <button type="button" class="chip active" data-group="fine">細分產業</button>
+        <button type="button" class="chip" data-group="sector">大類</button>
       </div>
-      <p class="explain">長條是資金流強度：收在當日高檔的量多就往右（紅），收在低檔的量多就往左（綠）。用 12 個產業 ETF 代表族群。點一列看成分股。</p>
+      <div class="windows" id="us-days">
+        <span>回看</span>
+        <input id="us-day-slider" type="range" min="1" max="10" value="5" step="1">
+        <strong id="us-day-label">近 5 日</strong>
+      </div>
+      <p class="explain" id="us-explain">長條是這段期間的資金流強度：收在高檔的量多就往右（紅），收在低檔的量多就往左（綠）。點一列看成分股。</p>
       <div class="flow-chart" id="us-flow"></div>
       <div class="map" id="us-map"></div>
       <div class="flows">

@@ -9,7 +9,9 @@ const state = {
   loading: {},
   selected: { tw: null, us: null },
   usWindow: 5,
+  usGroup: "fine",
   twGroup: "theme",
+  twDays: 1,
   screenList: "suitable",
 };
 
@@ -416,8 +418,62 @@ function scrollToDetail(id) {
 
 /* Taiwan sectors */
 
-function twDelta(sector) {
+function twDays(data) {
+  const maxDays = Math.max(1, data.history_days || 1);
+  return Math.min(Math.max(state.twDays, 1), maxDays);
+}
+
+function twDelta(sector, data) {
+  const days = data ? twDays(data) : 1;
+  const deltas = sector.share_deltas || [];
+  if (deltas.length >= days && deltas[days - 1] != null) return deltas[days - 1];
   return sector.share_delta;
+}
+
+function twReturn(sector, data) {
+  const days = data ? twDays(data) : 1;
+  const returns = sector.window_returns || [];
+  if (days > 1 && returns.length >= days && returns[days - 1] != null) return returns[days - 1];
+  return sector.change_pct;
+}
+
+function twSignal(sector, data) {
+  const days = data ? twDays(data) : 1;
+  const delta = twDelta(sector, data);
+  const change = twReturn(sector, data);
+  const threshold = 0.2 * days;
+  if (delta == null) return sector.signal;
+  if (delta >= threshold && change > 0) return "inflow";
+  if (delta <= -threshold && change < 0) return "outflow";
+  return "neutral";
+}
+
+function renderSpark(path, todayShare, quoteDate) {
+  const points = [...(path || [])].filter((value) => value != null);
+  if (todayShare != null) points.push(todayShare);
+  if (points.length < 2) return null;
+  const width = 320;
+  const height = 72;
+  const min = Math.min(...points);
+  const max = Math.max(...points);
+  const span = Math.max(max - min, 0.2);
+  const coords = points.map((value, index) => {
+    const x = (index / (points.length - 1)) * (width - 8) + 4;
+    const y = height - 8 - ((value - min) / span) * (height - 16);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("class", "spark");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `${quoteDate || ""} 成交比重走勢`);
+  const line = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+  line.setAttribute("fill", "none");
+  line.setAttribute("stroke", "#8a4b08");
+  line.setAttribute("stroke-width", "2");
+  line.setAttribute("points", coords.join(" "));
+  svg.append(line);
+  return svg;
 }
 
 function renderTw() {
@@ -431,15 +487,22 @@ function renderTw() {
     chip.classList.toggle("active", chip.dataset.group === state.twGroup);
     chip.disabled = chip.dataset.group === "theme" && !themes.length;
   }
-  $("#headline").textContent = data.has_baseline
-    ? `${session}，與 ${data.base_date} 比較各${useThemes ? "主題" : "族群"}分到的成交金額比重。`
+  const days = twDays(data);
+  const slider = $("#tw-day-slider");
+  slider.max = String(Math.max(1, data.history_days || 1));
+  slider.value = String(days);
+  $("#tw-day-label").textContent = `近 ${days} 日`;
+  const baseDate = (data.history_dates || [])[days - 1] || data.base_date;
+  $("#headline").textContent = data.has_baseline || days > 1
+    ? `${session}，與 ${baseDate || "較早交易日"} 比較各${useThemes ? "主題" : "族群"}分到的成交金額比重。`
     : `${session}。前一交易日資料暫缺，先用加權漲跌排序。`;
-  if (!data.has_baseline) {
+  const span = days === 1 ? "上一交易日" : `${days} 個交易日前`;
+  if (!data.has_baseline && days === 1) {
     $("#tw-explain").textContent = "前一交易日資料暫缺，長條先看加權漲跌。往右是上漲，往左是下跌。點一列看股票。";
   } else if (useThemes) {
-    $("#tw-explain").textContent = "長條是這個主題的成交金額比重，比上一交易日多了或少了幾個百分點。往右、紅色是資金移入；往左、綠色是資金移出。主題可以重疊，所以比重加總會超過 100%。點一列看股票。";
+    $("#tw-explain").textContent = `長條是這個主題的成交金額比重，比${span}多了或少了幾個百分點。往右、紅色是資金移入；往左、綠色是資金移出。主題可以重疊，所以比重加總會超過 100%。點一列看股票。`;
   } else {
-    $("#tw-explain").textContent = "長條是這個產業的成交金額比重，比上一交易日多了或少了幾個百分點。往右、紅色是資金移入；往左、綠色是資金移出。點一列看股票。";
+    $("#tw-explain").textContent = `長條是這個產業的成交金額比重，比${span}多了或少了幾個百分點。往右、紅色是資金移入；往左、綠色是資金移出。點一列看股票。`;
   }
   renderTemp($("#tw-temp"), data.temperature);
   $("#tw-stats").replaceChildren(
@@ -457,23 +520,23 @@ function renderTw() {
     scrollToDetail("#tw-detail");
   };
   const flowRows = [...sectors]
-    .sort((a, b) => (data.has_baseline ? (b.share_delta ?? 0) - (a.share_delta ?? 0) : b.change_pct - a.change_pct))
+    .sort((a, b) => (twDelta(b, data) ?? b.change_pct) - (twDelta(a, data) ?? a.change_pct))
     .map((sector) => ({
       sector,
       name: sector.name,
-      value: data.has_baseline ? sector.share_delta : sector.change_pct,
-      label: data.has_baseline ? `${signed(sector.share_delta, 2)} 點` : signed(sector.change_pct, 2, "%"),
+      value: twDelta(sector, data) ?? sector.change_pct,
+      label: twDelta(sector, data) == null ? signed(sector.change_pct, 2, "%") : `${signed(twDelta(sector, data), 2)} 點`,
     }));
   renderFlowChart($("#tw-flow"), flowRows, key, (row) => row.sector.name, pick);
   renderMap(
     $("#tw-map"),
     sectors.filter((s) => s.share >= (useThemes ? 0.4 : 0.15)),
     (s) => s.share,
-    (s) => (data.has_baseline ? heat(twDelta(s), 1.5) : heat(s.change_pct, 3)),
+    (s) => (twDelta(s, data) == null ? heat(s.change_pct, 3) : heat(twDelta(s, data), 1.5 * days)),
     (s) => [
       `比重 ${s.share.toFixed(1)}%`,
-      data.has_baseline ? `變化 ${signed(s.share_delta, 2)} 點` : `漲跌 ${signed(s.change_pct, 2, "%")}`,
-      data.has_baseline ? `漲跌 ${signed(s.change_pct, 2, "%")}` : `買盤 ${signed(s.pressure, 0)}`,
+      twDelta(s, data) == null ? `漲跌 ${signed(s.change_pct, 2, "%")}` : `變化 ${signed(twDelta(s, data), 2)} 點`,
+      `漲跌 ${signed(twReturn(s, data), 2, "%")}`,
     ],
     key,
     (s) => s.name,
@@ -481,18 +544,18 @@ function renderTw() {
   );
 
   const describe = (s) =>
-    data.has_baseline
-      ? `比重 ${signed(s.share_delta, 2)} 點 · 漲跌 ${signed(s.change_pct, 2, "%")}`
-      : `漲跌 ${signed(s.change_pct, 2, "%")} · 買盤 ${signed(s.pressure, 0)}`;
-  renderFlowList($("#tw-in"), sectors.filter((s) => s.signal === "inflow").slice(0, 6), describe, pick);
+    twDelta(s, data) == null
+      ? `漲跌 ${signed(s.change_pct, 2, "%")} · 買盤 ${signed(s.pressure, 0)}`
+      : `比重 ${signed(twDelta(s, data), 2)} 點 · 漲跌 ${signed(twReturn(s, data), 2, "%")}`;
+  renderFlowList($("#tw-in"), sectors.filter((s) => twSignal(s, data) === "inflow").slice(0, 6), describe, pick);
   renderFlowList(
     $("#tw-out"),
-    sectors.filter((s) => s.signal === "outflow").reverse().slice(0, 6),
+    sectors.filter((s) => twSignal(s, data) === "outflow").reverse().slice(0, 6),
     describe,
     pick
   );
 
-  const selected = sectors.find((s) => s.name === key) || sectors.find((s) => s.signal === "inflow") || sectors[0];
+  const selected = sectors.find((s) => s.name === key) || sectors.find((s) => twSignal(s, data) === "inflow") || sectors[0];
   renderTwDetail(selected, data);
   renderNotes($("#tw-notes"), data.notes);
 }
@@ -502,22 +565,31 @@ function renderTwDetail(sector, data) {
   box.replaceChildren();
   if (!sector) return;
   const head = el("div", "detail-head");
-  head.append(el("h2", "", sector.name), el("span", `badge ${sector.signal}`, SIGNAL_LABEL[sector.signal]));
+  const days = twDays(data);
+  const delta = twDelta(sector, data);
+  const path = (sector.share_path || []).slice(0, days);
+  const thenShare = path.length ? path[path.length - 1] : sector.share_prev;
+  head.append(el("h2", "", sector.name), el("span", `badge ${twSignal(sector, data)}`, SIGNAL_LABEL[twSignal(sector, data)]));
   box.append(head);
 
   const metrics = el("div", "metrics");
   metrics.append(
     stat("今日比重", sector.share_now == null ? `${sector.share.toFixed(2)}%` : `${sector.share_now.toFixed(2)}%`),
-    stat("上一交易日比重", sector.share_prev == null ? "—" : `${sector.share_prev.toFixed(2)}%`),
-    stat("比重變化", sector.share_delta == null ? "—" : `${signed(sector.share_delta, 2)} 點`, tone(sector.share_delta)),
-    stat("加權漲跌", signed(sector.change_pct, 2, "%"), tone(sector.change_pct)),
+    stat(days === 1 ? "上一交易日比重" : `${days} 日前比重`, thenShare == null ? "—" : `${thenShare.toFixed(2)}%`),
+    stat("比重變化", delta == null ? "—" : `${signed(delta, 2)} 點`, tone(delta)),
+    stat(days === 1 ? "加權漲跌" : `${days} 日加權漲跌`, signed(twReturn(sector, data), 2, "%"), tone(twReturn(sector, data))),
     stat("買盤位置", signed(sector.pressure, 0), tone(sector.pressure)),
     stat("量能（對昨日同時段）", sector.rvol == null ? "—" : `${sector.rvol.toFixed(2)} 倍`),
     stat("漲 / 跌家數", `${sector.up} / ${sector.down}`),
     stat("三大法人", sector.inst_value == null ? "收盤後" : money(sector.inst_value), tone(sector.inst_value))
   );
   box.append(metrics);
-  box.append(el("p", "explain", "買盤位置：價格落在今天最高與最低之間的哪裡，+100 是收在最高、-100 是收在最低，用成交金額加權。"));
+  box.append(el("p", "explain", "買盤位置：價格落在今天最高與最低之間的哪裡，+100 是收在最高、-100 是收在最低，用成交金額加權。這不是收盤價預估。"));
+  const spark = renderSpark([...path].reverse(), sector.share, data.quote_date);
+  if (spark) {
+    box.append(el("p", "explain", `近 ${days} 日成交比重。最後一點是今天到目前為止的比重。`));
+    box.append(spark);
+  }
 
   box.append(el("h3", "", "族群內候選"));
   box.append(
@@ -561,12 +633,41 @@ function renderTwDetail(sector, data) {
 
 /* US sectors */
 
+function usSignal(sector, w) {
+  const cmf = sector[`cmf${w}`];
+  const ret = sector[`ret${w}`];
+  if (cmf == null || ret == null) return "neutral";
+  if (cmf >= 0.05 && ret > 0) return "inflow";
+  if (cmf <= -0.05 && ret < 0) return "outflow";
+  return "neutral";
+}
+
+function usPick(stock, w) {
+  return (stock[`cmf${w}`] ?? 0) >= 0.05
+    && (stock[`ret${w}`] ?? 0) > 0
+    && (stock.rs20 ?? 0) > 0
+    && (stock.rvol ?? 0) >= 0.9;
+}
+
 function renderUs() {
   const data = state.data.us;
   if (!data) return;
   const w = state.usWindow;
+  const fine = data.fine || [];
+  const useFine = state.usGroup === "fine" && fine.length > 0;
+  if (state.usGroup === "fine" && !fine.length) state.usGroup = "sector";
+  for (const chip of document.querySelectorAll("#us-groups .chip")) {
+    chip.classList.toggle("active", chip.dataset.group === state.usGroup);
+    chip.disabled = chip.dataset.group === "fine" && !fine.length;
+  }
+  const slider = $("#us-day-slider");
+  slider.value = String(w);
+  $("#us-day-label").textContent = `近 ${w} 日`;
   const bench = data.benchmark;
   $("#headline").textContent = `美股資料到 ${data.last_day}（美東），${data.live ? "盤中，按重新整理才更新" : "目前休市"}。以 SPY 當大盤比較。`;
+  $("#us-explain").textContent = useFine
+    ? `長條是近 ${w} 日資金流強度：收在高檔的量多就往右，收在低檔的量多就往左。細分產業用較窄的產業 ETF，同一檔股票可以出現在不只一組。點一列看成分股。`
+    : `長條是近 ${w} 日資金流強度：收在高檔的量多就往右，收在低檔的量多就往左。大類是原本的產業 ETF。點一列看成分股。`;
   renderTemp($("#us-temp"), data.temperature);
   $("#us-stats").replaceChildren(
     stat("資料日（美東）", data.last_day || "—"),
@@ -574,11 +675,8 @@ function renderUs() {
     stat(`SPY ${w} 日資金流`, signed(bench[`cmf${w}`], 2), tone(bench[`cmf${w}`])),
     stat("狀態", data.live ? "盤中" : "休市")
   );
-  for (const chip of document.querySelectorAll("#us-windows .chip")) {
-    chip.classList.toggle("active", Number(chip.dataset.window) === w);
-  }
 
-  const sectors = [...data.sectors].sort((a, b) => (b[`cmf${w}`] ?? 0) - (a[`cmf${w}`] ?? 0));
+  const sectors = [...(useFine ? fine : data.sectors)].sort((a, b) => (b[`cmf${w}`] ?? 0) - (a[`cmf${w}`] ?? 0));
   const key = state.selected.us;
   const pick = (sector) => {
     state.selected.us = sector.symbol;
@@ -602,57 +700,72 @@ function renderUs() {
     sectors,
     (s) => Math.max((s[`dollars${w}`] || 0) / 1e9 / w, 0.5),
     (s) => heat(s[`cmf${w}`], 0.25),
-    (s) => [s.symbol, `資金流 ${signed(s[`cmf${w}`], 2)}`, `漲跌 ${signed(s[`ret${w}`], 2, "%")}`],
+    (s) => [s.symbol, `資金流 ${signed(s[`cmf${w}`], 2)}`, `漲跌 ${signed(s[`ret${w}`], 2, "%")}`, s.share == null ? "" : `相對 SPY 成交 ${s.share.toFixed(1)}%`],
     key,
     (s) => s.symbol,
     pick
   );
   const describe = (s) => `${s.symbol} · 資金流 ${signed(s[`cmf${w}`], 2)} · ${signed(s[`ret${w}`], 2, "%")}`;
-  renderFlowList($("#us-in"), sectors.filter((s) => (s[`cmf${w}`] ?? 0) >= 0.05 && (s[`ret${w}`] ?? 0) > 0), describe, pick);
+  renderFlowList($("#us-in"), sectors.filter((s) => usSignal(s, w) === "inflow").slice(0, 6), describe, pick);
   renderFlowList(
     $("#us-out"),
-    sectors.filter((s) => (s[`cmf${w}`] ?? 0) <= -0.05 && (s[`ret${w}`] ?? 0) < 0).reverse(),
+    sectors.filter((s) => usSignal(s, w) === "outflow").reverse().slice(0, 6),
     describe,
     pick
   );
 
   const selected = sectors.find((s) => s.symbol === key) || sectors[0];
-  renderUsDetail(selected);
+  renderUsDetail(selected, w);
   renderNotes($("#us-notes"), data.notes);
 }
 
-function renderUsDetail(sector) {
+function renderUsDetail(sector, w) {
   const box = $("#us-detail");
   box.replaceChildren();
   if (!sector) return;
+  const days = w || state.usWindow;
+  const signal = usSignal(sector, days);
   const head = el("div", "detail-head");
-  head.append(el("h2", "", `${sector.label}（${sector.symbol}）`), el("span", `badge ${sector.signal}`, SIGNAL_LABEL[sector.signal]));
+  head.append(el("h2", "", `${sector.label}（${sector.symbol}）`), el("span", `badge ${signal}`, SIGNAL_LABEL[signal]));
   box.append(head);
 
+  const delta = (sector.share_deltas || [])[days - 1];
   const metrics = el("div", "metrics");
-  for (const n of [1, 5, 20]) {
-    metrics.append(
-      stat(`${n} 日漲跌`, signed(sector[`ret${n}`], 2, "%"), tone(sector[`ret${n}`])),
-      stat(`${n} 日資金流`, signed(sector[`cmf${n}`], 2), tone(sector[`cmf${n}`]))
-    );
-  }
   metrics.append(
+    stat(`近 ${days} 日漲跌`, signed(sector[`ret${days}`], 2, "%"), tone(sector[`ret${days}`])),
+    stat(`近 ${days} 日資金流`, signed(sector[`cmf${days}`], 2), tone(sector[`cmf${days}`])),
+    stat("相對 SPY 成交", sector.share == null ? "—" : `${sector.share.toFixed(2)}%`),
+    stat("成交比重變化", delta == null ? "—" : `${signed(delta, 2)} 點`, tone(delta)),
     stat("20 日比大盤", signed(sector.rs20, 2, " 點"), tone(sector.rs20)),
     stat("今日量比", sector.rvol == null ? "—" : `${sector.rvol.toFixed(2)} 倍`)
   );
   box.append(metrics);
+  const spark = renderSpark(sector.cmf_path, null, sector.symbol);
+  if (spark) {
+    box.append(el("p", "explain", "近 10 日每天的收盤位置。正的代表收在當日高檔，負的代表收在低檔。這不是收盤價預估。"));
+    box.append(spark);
+  }
 
+  const picks = sector.stocks.filter((stock) => usPick(stock, days)).slice(0, 5);
   box.append(el("h3", "", "族群內候選"));
-  box.append(el("p", "explain", "條件：5 日資金流強度至少 +0.05、5 日上漲、20 日比 SPY 強、今天量不低於平常的 0.9 倍。"));
-  if (!sector.picks.length) {
+  box.append(el("p", "explain", `條件：近 ${days} 日資金流強度至少 +0.05、這段期間上漲、20 日比 SPY 強、今天量不低於平常的 0.9 倍。`));
+  if (!picks.length) {
     box.append(el("p", "muted", "這個族群目前沒有同時符合條件的股票。"));
   } else {
     const cards = el("div", "cards");
-    for (const stock of sector.picks) {
+    for (const stock of picks) {
       const card = el("div", "card");
       const top = el("div", "card-top");
       top.append(nameCell(stock.symbol, stock.name, stock.symbol), el("strong", tone(stock.ret1), signed(stock.ret1, 2, "%")));
-      card.append(top, el("div", "muted", `$${stock.price}`), reasonList(stock.reasons));
+      card.append(
+        top,
+        el("div", "muted", `$${stock.price}`),
+        reasonList([
+          `近 ${days} 日資金流強度 ${signed(stock[`cmf${days}`], 2)}`,
+          `近 ${days} 日漲跌 ${signed(stock[`ret${days}`], 2, "%")}，20 日比大盤 ${signed(stock.rs20, 2)} 點`,
+          `今日量是 20 日均量的 ${stock.rvol.toFixed(1)} 倍`,
+        ])
+      );
       cards.append(card);
     }
     box.append(cards);
@@ -665,14 +778,13 @@ function renderUsDetail(sector) {
         { label: "股票", render: (s) => nameCell(s.symbol, s.name, s.symbol) },
         { label: "價格", num: true, render: (s) => (s.price == null ? "—" : `$${s.price}`) },
         { label: "1 日", num: true, tone: (s) => s.ret1, render: (s) => signed(s.ret1, 2, "%") },
-        { label: "5 日", num: true, tone: (s) => s.ret5, render: (s) => signed(s.ret5, 2, "%") },
+        { label: `近 ${days} 日`, num: true, tone: (s) => s[`ret${days}`], render: (s) => signed(s[`ret${days}`], 2, "%") },
         { label: "20 日", num: true, tone: (s) => s.ret20, render: (s) => signed(s.ret20, 2, "%") },
-        { label: "5 日資金流", num: true, tone: (s) => s.cmf5, render: (s) => signed(s.cmf5, 2) },
-        { label: "5 日淨流（估）", num: true, tone: (s) => s.flow5, render: (s) => usd(s.flow5) },
+        { label: `近 ${days} 日資金流`, num: true, tone: (s) => s[`cmf${days}`], render: (s) => signed(s[`cmf${days}`], 2) },
         { label: "20 日比大盤", num: true, tone: (s) => s.rs20, render: (s) => signed(s.rs20, 2) },
         { label: "量比", num: true, render: (s) => (s.rvol == null ? "—" : s.rvol.toFixed(2)) },
       ],
-      sector.stocks
+      [...sector.stocks].sort((a, b) => (b[`cmf${days}`] ?? 0) - (a[`cmf${days}`] ?? 0))
     )
   );
 }
@@ -883,7 +995,7 @@ function findWatchedStock(code) {
   }
   const us = state.data.us;
   if (us) {
-    for (const sector of us.sectors) {
+    for (const sector of [...(us.fine || []), ...us.sectors]) {
       const hit = sector.stocks.find((s) => s.symbol === code);
       if (hit) {
         return {
@@ -1020,12 +1132,17 @@ for (const chip of document.querySelectorAll("#broker-presets .chip")) {
 for (const tab of document.querySelectorAll(".tab")) {
   tab.addEventListener("click", () => show(tab.dataset.view));
 }
-for (const chip of document.querySelectorAll("#us-windows .chip")) {
+for (const chip of document.querySelectorAll("#us-groups .chip")) {
   chip.addEventListener("click", () => {
-    state.usWindow = Number(chip.dataset.window);
+    state.usGroup = chip.dataset.group;
+    state.selected.us = null;
     renderUs();
   });
 }
+$("#us-day-slider").addEventListener("input", () => {
+  state.usWindow = Number($("#us-day-slider").value) || 1;
+  renderUs();
+});
 for (const chip of document.querySelectorAll("#tw-groups .chip")) {
   chip.addEventListener("click", () => {
     state.twGroup = chip.dataset.group;
@@ -1033,6 +1150,10 @@ for (const chip of document.querySelectorAll("#tw-groups .chip")) {
     renderTw();
   });
 }
+$("#tw-day-slider").addEventListener("input", () => {
+  state.twDays = Number($("#tw-day-slider").value) || 1;
+  renderTw();
+});
 for (const chip of document.querySelectorAll(".subtabs .chip")) {
   chip.addEventListener("click", () => {
     state.screenList = chip.dataset.list;

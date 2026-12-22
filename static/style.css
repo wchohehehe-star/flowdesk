@@ -112,6 +112,9 @@ button:disabled { opacity: 0.6; cursor: wait; }
 
 .windows, .subtabs { display: flex; align-items: center; gap: 8px; margin: 12px 0 4px; flex-wrap: wrap; }
 .windows span { color: var(--muted); font-size: 13px; }
+.windows input[type="range"] { width: min(280px, 52vw); accent-color: var(--ink); }
+.windows strong { font-variant-numeric: tabular-nums; }
+.spark { width: 100%; height: 72px; display: block; margin-top: 8px; }
 
 .flow-chart {
   display: flex;
