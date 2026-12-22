@@ -5,7 +5,15 @@ from __future__ import annotations
 from datetime import datetime
 
 from common import CACHE, TW_TZ
-from tw_data import EXCLUDED_INDUSTRIES, load_baseline, load_companies, load_inst_streaks, load_institutions, load_live_quotes
+from tw_data import (
+    EXCLUDED_INDUSTRIES,
+    load_baseline,
+    load_close_quotes,
+    load_companies,
+    load_inst_streaks,
+    load_institutions,
+    load_live_quotes,
+)
 
 LIVE_TTL = 45
 SESSION_OPEN_MINUTE = 9 * 60
@@ -99,7 +107,10 @@ def classify(sector: dict) -> str:
 def build_tw_sectors() -> dict:
     companies, notes = CACHE.get("tw:companies", 6 * 3600, load_companies)
     notes = list(notes)
-    quotes, quote_date, quote_time, quote_notes = load_live_quotes(companies)
+    try:
+        quotes, quote_date, quote_time, quote_notes = load_live_quotes(companies)
+    except RuntimeError:
+        quotes, quote_date, quote_time, quote_notes = load_close_quotes()
     notes += quote_notes
     baseline, base_date, base_notes = CACHE.get(f"tw:baseline:{quote_date}", 3600, lambda: load_baseline(quote_date))
     notes += base_notes

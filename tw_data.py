@@ -353,6 +353,57 @@ def load_live_quotes(companies: dict[str, dict]) -> tuple[dict[str, dict], str, 
     return quotes, compact_to_iso(stamp[0]), stamp[1], notes
 
 
+def load_close_quotes() -> tuple[dict[str, dict], str, str, list[str]]:
+    """Last completed session, used when the live MIS snapshot is unreachable."""
+    quotes: dict[str, dict] = {}
+    notes = ["即時行情讀不到，改顯示前一交易日收盤"]
+    quote_date = ""
+    try:
+        rows = fetch_json("https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL")
+        if rows:
+            quote_date = roc_to_iso(str(rows[0].get("Date", "")))
+        for row in rows or []:
+            code = str(row.get("Code", "")).strip()
+            close = parse_number(row.get("ClosingPrice"))
+            change = parse_number(row.get("Change"))
+            value = parse_number(row.get("TradeValue"))
+            prev = close - change
+            if not COMMON_CODE.match(code) or close <= 0 or prev <= 0 or value <= 0:
+                continue
+            high = parse_number(row.get("HighestPrice")) or close
+            low = parse_number(row.get("LowestPrice")) or close
+            quotes[code] = {
+                "price": close,
+                "prev": prev,
+                "high": max(high, close),
+                "low": min(low, close) if low > 0 else close,
+                "value": value,
+            }
+    except NETWORK_ERRORS as exc:
+        notes.append(f"上市收盤讀不到：{exc}")
+    try:
+        otc_date, otc_rows = load_otc()
+        if not quote_date:
+            quote_date = otc_date
+        for row in otc_rows:
+            close = row["close"]
+            prev = close / (1 + row["change_pct"] / 100) if row["change_pct"] != -100 else close
+            if prev <= 0:
+                continue
+            quotes[row["code"]] = {
+                "price": close,
+                "prev": prev,
+                "high": close,
+                "low": close,
+                "value": row["trade_value"],
+            }
+    except NETWORK_ERRORS as exc:
+        notes.append(f"上櫃收盤讀不到：{exc}")
+    if not quotes or not quote_date:
+        raise RuntimeError("證交所即時行情讀不到，前一交易日收盤也讀不到")
+    return quotes, quote_date, "收盤", notes
+
+
 def load_baseline(before_iso: str) -> tuple[dict[str, float], str | None, list[str]]:
     """Per-stock trade value of the last session before `before_iso`."""
     values: dict[str, float] = {}
