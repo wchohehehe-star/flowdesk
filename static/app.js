@@ -13,7 +13,39 @@ const state = {
   twGroup: "theme",
   twDays: 1,
   screenList: "suitable",
+  stale: {},
 };
+
+const SNAPSHOT_KEY = "flowdesk_last_snapshot_v1";
+const SNAPSHOT_VIEWS = ["tw", "us", "screen"];
+
+function readSnapshots() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SNAPSHOT_KEY) || "{}");
+    return raw && typeof raw === "object" ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSnapshot(view, payload) {
+  if (!SNAPSHOT_VIEWS.includes(view) || !payload || !payload.generated_at) return;
+  try {
+    const saved = readSnapshots();
+    saved[view] = payload;
+    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(saved));
+  } catch {}
+}
+
+function restoreSnapshots() {
+  const saved = readSnapshots();
+  for (const view of SNAPSHOT_VIEWS) {
+    if (saved[view] && saved[view].generated_at) {
+      state.data[view] = saved[view];
+      state.stale[view] = true;
+    }
+  }
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -1052,19 +1084,29 @@ async function load(view, quiet = false) {
   state.loading[view] = true;
   if (view === state.view) $("#refresh").disabled = true;
   if (!quiet && view === state.view) {
-    $("#status").textContent = state.data[view] ? "更新中。" : "第一次讀取全市場資料，大約要 15 到 40 秒。";
+    $("#status").textContent = state.stale[view]
+      ? `先顯示上次資料（${state.data[view].generated_at}），新資料讀取中。`
+      : state.data[view]
+        ? "更新中。"
+        : "第一次讀取全市場資料，大約要 15 到 40 秒。";
   }
   try {
     const response = await fetch(ENDPOINTS[view], { cache: "no-store" });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || "讀取失敗");
     state.data[view] = payload;
+    state.stale[view] = false;
+    saveSnapshot(view, payload);
     if (view === state.view) {
       RENDERERS[view]();
       $("#status").textContent = `更新時間 ${payload.generated_at}`;
     }
   } catch (error) {
-    if (view === state.view) $("#status").textContent = `讀取失敗：${error.message}`;
+    if (view === state.view) {
+      $("#status").textContent = state.data[view]
+        ? `更新失敗，仍顯示上次資料：${error.message}`
+        : `讀取失敗：${error.message}`;
+    }
   } finally {
     state.loading[view] = false;
     if (view === state.view) {
@@ -1088,20 +1130,22 @@ function show(view) {
   }
   if (view === "watch") {
     renderWatch();
-    if (!state.data.tw) load("tw", true).then(() => state.view === "watch" && renderWatch());
-    if (!state.data.us) load("us", true).then(() => state.view === "watch" && renderWatch());
+    if (!state.data.tw || state.stale.tw) load("tw", true).then(() => state.view === "watch" && renderWatch());
+    if (!state.data.us || state.stale.us) load("us", true).then(() => state.view === "watch" && renderWatch());
     $("#status").textContent = "自選股已儲存於本機瀏覽器。";
     renderLive();
     return;
   }
   if (state.data[view]) {
     RENDERERS[view]();
-    $("#status").textContent = `更新時間 ${state.data[view].generated_at}`;
+    $("#status").textContent = state.stale[view]
+      ? `先顯示上次資料（${state.data[view].generated_at}），新資料讀取中。`
+      : `更新時間 ${state.data[view].generated_at}`;
   } else {
     $("#headline").textContent = "讀取中。";
   }
   renderLive();
-  if (!state.data[view]) load(view);
+  if (!state.data[view] || state.stale[view]) load(view);
 }
 
 function addWatchFromInput() {
@@ -1162,4 +1206,5 @@ for (const chip of document.querySelectorAll(".subtabs .chip")) {
 }
 $("#refresh").addEventListener("click", () => load(state.view));
 
+restoreSnapshots();
 show("tw");
