@@ -354,6 +354,7 @@ function mountInteractiveChart(data) {
     const closes = slice.map((p) => p.close);
     $("#chart-stats").replaceChildren(
       stat("最新收盤", `${data.last_close} 元`),
+      stat("技術狀況", data.tech_status || "—"),
       stat("短線支撐", data.support == null ? "—" : `${data.support} 元`),
       stat("單日漲跌", signed(data.change_pct, 2, "%")),
       stat(`區間最高(${slice.length}日)`, `${Math.max(...closes)} 元`),
@@ -428,16 +429,17 @@ function mountInteractiveChart(data) {
 
 function showChart(data) {
   $("#chart-title").textContent = `${data.code} ${data.name}`;
-  $("#chart-sub").textContent = data.support == null
-    ? (data.has_broker ? `近約 3 年股價 ＋ ${data.broker} 買賣超對照` : "近約 3 年股價走勢")
-    : `短線支撐 ${data.support} 元，${data.support_kind}。跌破就不要再跟這一次。`;
+  const supportText = data.support == null ? "" : `短線支撐 ${data.support} 元，${data.support_kind}。`;
+  $("#chart-sub").textContent = data.tech_status
+    ? `${data.tech_status}。${data.tech_note || ""}${supportText}`
+    : (supportText || (data.has_broker ? `近約 3 年股價 ＋ ${data.broker} 買賣超對照` : "近約 3 年股價走勢"));
   $("#chart-body").replaceChildren(mountInteractiveChart(data));
 }
 
 async function openStockChart(code, brokerInfo) {
   const modal = $("#chart-modal");
   modal.hidden = false;
-  const chartKey = `${code}:${brokerInfo?.b || ""}:${brokerInfo?.bhid || ""}`;
+  const chartKey = `${code}:${brokerInfo?.b || ""}:${brokerInfo?.bhid || ""}:${brokerInfo?.signal_date || ""}`;
   const previous = state.data.charts?.[chartKey];
   if (previous) {
     showChart(previous);
@@ -455,6 +457,7 @@ async function openStockChart(code, brokerInfo) {
       qs.set("bhid", brokerInfo.bhid);
       qs.set("broker", brokerInfo.broker || "");
     }
+    if (brokerInfo?.signal_date) qs.set("signal", brokerInfo.signal_date);
     const resp = await fetch(`/api/tw/chart?${qs.toString()}`, { cache: "no-store" });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || "無法載入圖表");
@@ -1054,13 +1057,14 @@ function renderBrokerMonitor(data) {
     table(
       [
         { label: "狀態", tone: (r) => (r.followable ? 1 : r.signal_rank === 1 ? 0 : -1), render: (r) => r.signal },
-        { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.sector}`, r.code, { broker: r.broker, b: r.b, bhid: r.bhid }) },
+        { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.sector}`, r.code, { broker: r.broker, b: r.b, bhid: r.bhid, signal_date: r.signal_date || "" }) },
         { label: "特殊分點", render: (r) => r.broker },
         { label: "最新1日", num: true, tone: (r) => r.recent_1d, render: (r) => `${r.recent_1d > 0 ? "+" : ""}${r.recent_1d.toLocaleString("zh-Hant")} 張` },
         { label: "近3日淨買", num: true, tone: (r) => r.recent_3d, render: (r) => `${r.recent_3d > 0 ? "+" : ""}${r.recent_3d.toLocaleString("zh-Hant")} 張` },
         { label: "進場後", num: true, tone: (r) => r.gain_since, render: (r) => (r.gain_since == null ? "—" : signed(r.gain_since, 2, "%")) },
         { label: "距進場", num: true, render: (r) => (r.days_later == null ? "—" : `${r.days_later} 日`) },
         { label: "支撐", num: true, render: (r) => (r.support == null ? "—" : `${r.support}（${r.support_kind}）`) },
+        { label: "技術", tone: (r) => (r.tech_status === "偏多" || r.tech_status === "站上月線" ? 1 : r.tech_status === "跌破支撐" || r.tech_status === "偏弱" ? -1 : 0), render: (r) => r.tech_status || "—" },
         { label: "近3次", render: (r) => (r.recent_seen ? `${r.recent_wins}/${r.recent_seen}` : "—") },
         { label: "沉寂間隔", num: true, tone: (r) => (r.quiet_gap || 0) - 15, render: (r) => (r.quiet_gap == null ? "—" : `${r.quiet_gap} 日`) },
         { label: "5年出沒", render: (r) => (r.buy_days_5y == null ? "—" : `${r.buy_days_5y}天 · 均沉${r.avg_gap ?? "—"}日`) },

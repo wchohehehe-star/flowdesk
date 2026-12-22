@@ -182,8 +182,9 @@ class Handler(BaseHTTPRequestHandler):
             b = (query.get("b") or [""])[0]
             bhid = (query.get("bhid") or [""])[0]
             broker_name = (query.get("broker") or [""])[0]
+            signal_date = (query.get("signal") or [""])[0]
             try:
-                self.send_json(200, get_stock_chart(code, b, bhid, broker_name))
+                self.send_json(200, get_stock_chart(code, b, bhid, broker_name, signal_date))
             except ValueError as exc:
                 self.send_json(400, {"error": str(exc)})
             except Exception as exc:

@@ -623,6 +623,40 @@ def _entry_floor(bars: list[dict], signal_date: str) -> tuple[float | None, int]
     return round(min(lows), 2), len(lows)
 
 
+def _tech_view(bars: list[dict], support: float | None = None) -> dict:
+    """One short reading for a stock: where price sits versus the 20-day and 60-day averages."""
+    if len(bars) < 21:
+        return {"tech_status": "資料不足", "tech_note": "日線還不夠判斷月線。", "ma20": None, "ma60": None}
+    closes = [bar["close"] for bar in bars]
+    close = closes[-1]
+    ma20 = sum(closes[-20:]) / 20
+    ma60 = sum(closes[-60:]) / 60 if len(closes) >= 60 else None
+    ret5 = (close / closes[-6] - 1) * 100
+    dist20 = (close / ma20 - 1) * 100
+    if support and close < support:
+        status = "跌破支撐"
+    elif ma60 and close >= ma20 and close >= ma60 and ret5 >= 0:
+        status = "偏多"
+    elif close >= ma20:
+        status = "站上月線"
+    elif ma60 and close >= ma60:
+        status = "拉回，還在季線上"
+    else:
+        status = "偏弱"
+    parts = [f"月線 {ma20:.2f}，現價離月線 {dist20:+.1f}%"]
+    if ma60:
+        parts.append(f"季線 {ma60:.2f}")
+    parts.append(f"近 5 日 {ret5:+.1f}%")
+    if support:
+        parts.append(f"距支撐 {(close / support - 1) * 100:+.1f}%")
+    return {
+        "tech_status": status,
+        "tech_note": "。".join(parts) + "。",
+        "ma20": round(ma20, 2),
+        "ma60": round(ma60, 2) if ma60 else None,
+    }
+
+
 def _support_level(bars: list[dict], signal_date: str = "") -> tuple[float | None, str]:
     """One price for a short-term follow: the low since the broker bought, or the prior trough."""
     if not bars:
@@ -727,6 +761,7 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str, bars_cache: dict, 
     recent_ok = seen < 3 or wins >= 2
     still_early = gain is not None and days_later is not None and days_later <= 3 and gain < 4
     support, support_kind = _support_level(bars, signal_date if signal_rank >= 2 else "")
+    tech = _tech_view(bars, support)
     followable = signal_rank >= 2 and still_early and recent_ok
     if signal_rank >= 2 and not recent_ok:
         signal = "近期失效"
@@ -754,6 +789,8 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str, bars_cache: dict, 
         "signal_date": signal_date,
         "support": support,
         "support_kind": support_kind,
+        "tech_status": tech["tech_status"],
+        "tech_note": tech["tech_note"],
     }
 
 
@@ -801,10 +838,10 @@ def build_special_monitor() -> dict:
 
 
 def get_special_monitor() -> dict:
-    return CACHE.get("tw:brokers:monitor:v4", 300, build_special_monitor)
+    return CACHE.get("tw:brokers:monitor:v5", 300, build_special_monitor)
 
 
-def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "") -> dict:
+def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "", signal_date: str = "") -> dict:
     clean = code.strip().upper()
     if not CODE_RE.match(clean):
         raise ValueError("請輸入正確的台股代號")
@@ -830,7 +867,8 @@ def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "
             }
             for bar in recent
         ]
-        support, support_kind = _support_level(recent)
+        support, support_kind = _support_level(recent, signal_date)
+        tech = _tech_view(recent, support)
         closes = [p["close"] for p in points]
         last_close = closes[-1] if closes else 0
         prev_close = closes[-2] if len(closes) >= 2 else last_close
@@ -846,8 +884,12 @@ def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "
             "low": min(closes) if closes else 0,
             "support": support,
             "support_kind": support_kind,
+            "tech_status": tech["tech_status"],
+            "tech_note": tech["tech_note"],
+            "ma20": tech["ma20"],
+            "ma60": tech["ma60"],
             "points": points,
         }
 
-    key = f"tw:chart:{clean}:{b}:{bhid}:v2"
+    key = f"tw:chart:{clean}:{b}:{bhid}:{signal_date}:v3"
     return CACHE.get(key, 300, _build)
