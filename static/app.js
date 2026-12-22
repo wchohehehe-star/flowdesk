@@ -239,6 +239,20 @@ function renderSession(target, view) {
   target.append(openBox, pathBox);
 }
 
+function renderPosition(target, position) {
+  target.replaceChildren();
+  if (!position) {
+    target.hidden = true;
+    return;
+  }
+  target.hidden = false;
+  const head = el("div", "temp-head");
+  head.append(el("strong", "", `持股水位：${position.level}`));
+  target.append(head, el("div", "", position.reason || ""));
+  if (position.detail) target.append(el("div", "muted", position.detail));
+  target.append(el("div", "muted", "水位看加權指數和櫃買指數相對十日線、月線、季線的位置。這是研究用的整理，不是買賣建議。"));
+}
+
 function renderTemp(target, temp) {
   target.replaceChildren();
   if (!temp) return;
@@ -665,6 +679,7 @@ function renderTw() {
   }
   renderTemp($("#tw-temp"), data.temperature);
   renderFutures($("#tw-temp"), data.futures);
+  renderPosition($("#tw-position"), data.position);
   renderSession($("#tw-session"), data.session_view);
   $("#tw-stats").replaceChildren(
     stat("行情", session),

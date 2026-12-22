@@ -18,7 +18,9 @@ from tw_data import (
     load_index_quote,
     load_index_range,
     load_live_quotes,
+    load_otc_closes,
     load_themes,
+    load_twii_closes,
 )
 
 LIVE_TTL = 45
@@ -71,6 +73,121 @@ def market_temperature(up: int, down: int, avg_pressure: float, inflow_n: int, o
     else:
         label, advice = "偏冷", "大盤弱勢，建議先觀望"
     return {"score": score, "label": label, "advice": advice}
+
+
+def _with_live_close(rows: list[dict], day: str, price: float) -> list[dict]:
+    if not rows or price <= 0:
+        return rows
+    updated = [dict(row) for row in rows]
+    if updated[-1]["date"] == day:
+        updated[-1]["close"] = price
+    elif updated[-1]["date"] < day:
+        updated.append({"date": day, "close": price})
+    return updated
+
+
+def _line_view(rows: list[dict]) -> dict | None:
+    if len(rows) < 60:
+        return None
+    closes = [row["close"] for row in rows]
+    close = closes[-1]
+    ma10 = sum(closes[-10:]) / 10
+    ma20 = sum(closes[-20:]) / 20
+    ma60 = sum(closes[-60:]) / 60
+    return {
+        "date": rows[-1]["date"],
+        "close": round(close, 2),
+        "ma10": round(ma10, 2),
+        "ma20": round(ma20, 2),
+        "ma60": round(ma60, 2),
+        "vs10": round((close / ma10 - 1) * 100, 2),
+        "vs20": round((close / ma20 - 1) * 100, 2),
+        "vs60": round((close / ma60 - 1) * 100, 2),
+    }
+
+
+def market_position(tw_rows: list[dict], otc_rows: list[dict] | None) -> dict:
+    """Holding level from the weighted index and the OTC index versus 10, 20, and 60 day averages."""
+    tw = _line_view(tw_rows)
+    otc = _line_view(otc_rows or [])
+    if not tw:
+        return {"level": "資料不足", "reason": "加權指數日線還不夠判斷十日線、月線和季線。", "tw": tw, "otc": otc}
+
+    tw_above10 = tw["vs10"] > 0
+    tw_firm10 = tw["vs10"] >= 1
+    tw_above20 = tw["vs20"] >= 0
+    tw_above60 = tw["vs60"] >= 0
+    otc_above10 = bool(otc and otc["vs10"] >= 0.3)
+    otc_above20 = bool(otc and otc["vs20"] >= 0)
+    otc_above60 = bool(otc and otc["vs60"] >= 0)
+
+    if tw["vs20"] <= -7 and tw["vs10"] < 0:
+        level = "三成以下"
+        reason = "加權指數遠在十日線和月線之下，先把水位收到三成以下。"
+    elif (not tw_above60 and not tw_above10) or (tw["vs20"] <= -3 and not tw_above10):
+        level = "三成"
+        reason = "加權指數跌破季線或明顯跌破月線，而且還在十日線下，水位收到三成。"
+    elif tw_above10 and tw_above20 and tw_above60 and otc_above10 and otc_above20 and otc_above60:
+        level = "八成"
+        reason = "加權指數和櫃買指數都站上十日線、月線和季線，水位可以放到八成。"
+    elif tw_firm10 and otc_above10:
+        level = "五成"
+        reason = "加權指數站穩十日線，櫃買指數也站上十日線，水位回到五成。季線還在上面時，先不到八成。"
+    elif tw_above10 and not otc_above10:
+        level = "三成到五成"
+        reason = "加權指數站上十日線，櫃買指數還沒站穩，水位先放在三成到五成之間。"
+    elif tw_above10 and tw["vs10"] < 1 and not tw_above20:
+        level = "三成"
+        reason = "加權指數只剛站上十日線，月線還沒站回，水位先維持三成。"
+    elif not tw_above10 and tw_above60:
+        level = "五成"
+        reason = "加權指數跌破十日線，但季線還在，水位先降到五成。"
+    elif tw_above10:
+        level = "五成"
+        reason = "加權指數還在十日線上，水位維持五成。"
+    else:
+        level = "三成"
+        reason = "加權指數還在十日線下，水位先維持三成。"
+
+    parts = [
+        f"加權 {tw['close']}，離十日線 {tw['vs10']:+.1f}%、月線 {tw['vs20']:+.1f}%、季線 {tw['vs60']:+.1f}%"
+    ]
+    if otc:
+        parts.append(
+            f"櫃買 {otc['close']}，離十日線 {otc['vs10']:+.1f}%、月線 {otc['vs20']:+.1f}%、季線 {otc['vs60']:+.1f}%"
+        )
+    else:
+        parts.append("櫃買指數這次沒讀到，水位先只看加權指數")
+    return {
+        "level": level,
+        "reason": reason,
+        "detail": "。".join(parts) + "。",
+        "tw": tw,
+        "otc": otc,
+    }
+
+
+def _live_index() -> dict | None:
+    try:
+        return CACHE.get("tw:index", 45, load_index_quote)
+    except NETWORK_ERRORS:
+        return None
+
+
+def _position_or_note(notes: list[str], live_index: dict | None) -> dict | None:
+    try:
+        tw_rows = CACHE.get("tw:twii-closes", 6 * 3600, load_twii_closes)
+    except NETWORK_ERRORS as exc:
+        notes.append(f"加權指數日線暫時讀不到，持股水位先不算（{exc}）")
+        return None
+    if live_index and live_index.get("date") and live_index.get("price"):
+        tw_rows = _with_live_close(tw_rows, live_index["date"], live_index["price"])
+    try:
+        otc_rows = CACHE.get("tw:otc-closes", 6 * 3600, load_otc_closes)
+    except NETWORK_ERRORS as exc:
+        notes.append(f"櫃買指數日線暫時讀不到，持股水位先只看加權指數（{exc}）")
+        otc_rows = None
+    return market_position(tw_rows, otc_rows)
 
 
 def pick_reasons(stock: dict) -> list[str]:
@@ -391,6 +508,7 @@ def build_tw_sectors() -> dict:
         "temperature": market_temperature(up_count, down_count, avg_pressure, inflow_n, outflow_n),
         "futures": _futures_or_note(notes),
         "session_view": build_session_view(quotes, notes),
+        "position": _position_or_note(notes, _live_index()),
         "notes": notes,
         "sectors": sectors,
         "themes": themes,

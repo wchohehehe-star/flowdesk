@@ -873,3 +873,52 @@ def load_themes() -> dict:
     if not themes:
         raise RuntimeError("主題清單裡沒有可用的題材")
     return {"as_of": as_of, "themes": themes}
+
+
+def load_twii_closes() -> list[dict]:
+    """Daily TAIEX closes, oldest first."""
+    url = "https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII?range=1y&interval=1d"
+    result = fetch_json(url, timeout=15)["chart"]["result"][0]
+    quote = result["indicators"]["quote"][0]
+    rows = []
+    for stamp, close in zip(result["timestamp"], quote["close"]):
+        if close is None:
+            continue
+        day = datetime.fromtimestamp(stamp, TW_TZ).date().isoformat()
+        rows.append({"date": day, "close": float(close)})
+    if len(rows) < 60:
+        raise RuntimeError("加權指數日線不夠，算不出均線")
+    return rows
+
+
+def load_otc_closes() -> list[dict]:
+    """Daily TPEx index closes, oldest first."""
+    today = datetime.now(TW_TZ).date()
+    rows = []
+    seen = set()
+    for back in range(8, -1, -1):
+        month = today.month - back
+        year = today.year
+        while month <= 0:
+            month += 12
+            year -= 1
+        roc = f"{year - 1911}/{month:02d}/01"
+        url = (
+            "https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_index/"
+            f"st41_result.php?l=zh-tw&d={roc}&o=json"
+        )
+        payload = fetch_json(url, timeout=20)
+        for table in payload.get("tables") or []:
+            for item in table.get("data") or []:
+                if not item:
+                    continue
+                day = roc_to_iso(str(item[0]))
+                close = parse_number(item[4] if len(item) > 4 else 0)
+                if day in seen or close <= 0:
+                    continue
+                seen.add(day)
+                rows.append({"date": day, "close": close})
+    rows.sort(key=lambda row: row["date"])
+    if len(rows) < 60:
+        raise RuntimeError("櫃買指數日線不夠，算不出均線")
+    return rows
