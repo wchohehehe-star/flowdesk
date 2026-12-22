@@ -113,6 +113,49 @@ button:disabled { opacity: 0.6; cursor: wait; }
 .windows, .subtabs { display: flex; align-items: center; gap: 8px; margin: 12px 0 4px; flex-wrap: wrap; }
 .windows span { color: var(--muted); font-size: 13px; }
 
+.flow-chart {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 10px 0 16px;
+}
+.flow-row {
+  display: grid;
+  grid-template-columns: 8.6rem minmax(0, 1fr) 4.6rem;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: var(--card);
+  padding: 6px 8px;
+  text-align: left;
+  cursor: pointer;
+}
+.flow-row:hover { background: #fbf4ea; }
+.flow-row.selected { outline: 2px solid var(--ink); outline-offset: 0; }
+.flow-name { font-weight: 650; font-size: 14px; }
+.flow-track {
+  position: relative;
+  height: 16px;
+  border-radius: 999px;
+  background: #efeae3;
+  overflow: hidden;
+}
+.flow-track::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(28, 25, 21, 0.35);
+}
+.flow-bar { position: absolute; top: 2px; bottom: 2px; }
+.flow-bar.in { left: 50%; background: var(--up); border-radius: 0 999px 999px 0; }
+.flow-bar.out { right: 50%; background: var(--down); border-radius: 999px 0 0 999px; }
+.flow-val { text-align: right; font-variant-numeric: tabular-nums; font-size: 13px; }
+
 .map { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 16px; }
 .tile {
   flex-shrink: 1;
@@ -250,6 +293,7 @@ td.empty { color: var(--muted); }
   .stats, .metrics { grid-template-columns: 1fr 1fr; }
   .flows { grid-template-columns: 1fr; }
   .tile { min-height: 74px; flex-basis: 140px !important; }
+  .flow-row { grid-template-columns: 6.4rem minmax(0, 1fr) 4.2rem; }
   .detail { padding: 12px; }
   th, td { padding: 8px; font-size: 13px; }
 }

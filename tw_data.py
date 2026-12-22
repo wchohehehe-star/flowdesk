@@ -461,3 +461,43 @@ def load_baseline(before_iso: str) -> tuple[dict[str, float], str | None, list[s
     else:
         values.update(otc_values)
     return values, base_date, notes
+
+
+THEME_URL = "https://raw.githubusercontent.com/Sinotrade/shioaji-data/main/v1/tw/themes/themes.json"
+
+
+def load_themes() -> dict:
+    """Concept themes with member stock codes. One stock may belong to several themes."""
+    payload = fetch_json(THEME_URL, timeout=30)
+    if not isinstance(payload, list) or not payload:
+        raise RuntimeError("主題清單是空的")
+    themes = []
+    as_of = ""
+    for item in payload:
+        if not isinstance(item, dict) or item.get("kind") != "theme":
+            continue
+        stage_names = {
+            str(stage.get("id")): str(stage.get("name") or "")
+            for stage in item.get("stages") or []
+            if isinstance(stage, dict) and stage.get("id")
+        }
+        members: dict[str, str] = {}
+        for member in item.get("members") or []:
+            if not isinstance(member, dict):
+                continue
+            code = str(member.get("id") or "").split(".")[-1].strip()
+            if not COMMON_CODE.match(code) or code in members:
+                continue
+            members[code] = stage_names.get(str(member.get("stage") or ""), "")
+        if len(members) < 2:
+            continue
+        stamp = str(item.get("as_of") or "")
+        if stamp > as_of:
+            as_of = stamp
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        themes.append({"id": str(item.get("id") or name), "name": name, "members": members})
+    if not themes:
+        raise RuntimeError("主題清單裡沒有可用的題材")
+    return {"as_of": as_of, "themes": themes}

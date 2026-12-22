@@ -9,6 +9,7 @@ const state = {
   loading: {},
   selected: { tw: null, us: null },
   usWindow: 5,
+  twGroup: "theme",
   screenList: "suitable",
 };
 
@@ -369,6 +370,28 @@ function renderFlowList(target, sectors, describe, onPick) {
   }
 }
 
+function renderFlowChart(target, rows, selectedKey, keyOf, onPick) {
+  target.replaceChildren();
+  if (!rows.length) {
+    target.append(el("p", "muted", "目前沒有可比較的資金流向。"));
+    return;
+  }
+  const scale = Math.max(...rows.map((row) => Math.abs(row.value || 0)), 0.4);
+  for (const row of rows) {
+    const button = el("button", "flow-row");
+    button.type = "button";
+    if (keyOf(row) === selectedKey) button.classList.add("selected");
+    button.append(el("span", "flow-name", row.name));
+    const track = el("span", "flow-track");
+    const bar = el("span", `flow-bar ${(row.value || 0) >= 0 ? "in" : "out"}`);
+    bar.style.width = `${Math.min(Math.abs(row.value || 0) / scale, 1) * 50}%`;
+    track.append(bar);
+    button.append(track, el("span", `flow-val ${tone(row.value)}`, row.label));
+    button.addEventListener("click", () => onPick(row.sector));
+    target.append(button);
+  }
+}
+
 function renderMap(target, sectors, sizeOf, colorOf, lines, selectedKey, keyOf, onPick) {
   target.replaceChildren();
   const ordered = [...sectors].sort((a, b) => sizeOf(b) - sizeOf(a));
@@ -401,9 +424,23 @@ function renderTw() {
   const data = state.data.tw;
   if (!data) return;
   const session = data.live ? `盤中 ${data.quote_time}（約 20 秒延遲）` : `${data.quote_date} 收盤`;
+  const themes = data.themes || [];
+  const useThemes = state.twGroup === "theme" && themes.length > 0;
+  if (state.twGroup === "theme" && !themes.length) state.twGroup = "industry";
+  for (const chip of document.querySelectorAll("#tw-groups .chip")) {
+    chip.classList.toggle("active", chip.dataset.group === state.twGroup);
+    chip.disabled = chip.dataset.group === "theme" && !themes.length;
+  }
   $("#headline").textContent = data.has_baseline
-    ? `${session}，與 ${data.base_date} 比較各族群分到的成交金額比重。`
-    : `${session}。前一交易日資料暫缺，先用族群加權漲跌排序。`;
+    ? `${session}，與 ${data.base_date} 比較各${useThemes ? "主題" : "族群"}分到的成交金額比重。`
+    : `${session}。前一交易日資料暫缺，先用加權漲跌排序。`;
+  if (!data.has_baseline) {
+    $("#tw-explain").textContent = "前一交易日資料暫缺，長條先看加權漲跌。往右是上漲，往左是下跌。點一列看股票。";
+  } else if (useThemes) {
+    $("#tw-explain").textContent = "長條是這個主題的成交金額比重，比上一交易日多了或少了幾個百分點。往右、紅色是資金移入；往左、綠色是資金移出。主題可以重疊，所以比重加總會超過 100%。點一列看股票。";
+  } else {
+    $("#tw-explain").textContent = "長條是這個產業的成交金額比重，比上一交易日多了或少了幾個百分點。往右、紅色是資金移入；往左、綠色是資金移出。點一列看股票。";
+  }
   renderTemp($("#tw-temp"), data.temperature);
   $("#tw-stats").replaceChildren(
     stat("行情", session),
@@ -412,16 +449,25 @@ function renderTw() {
     stat("法人資料", data.has_institutions ? "已併入" : data.live ? "收盤後公布" : "尚未公布")
   );
 
-  const sectors = data.sectors;
+  const sectors = useThemes ? themes : data.sectors;
   const key = state.selected.tw;
   const pick = (sector) => {
     state.selected.tw = sector.name;
     renderTw();
     scrollToDetail("#tw-detail");
   };
+  const flowRows = [...sectors]
+    .sort((a, b) => (data.has_baseline ? (b.share_delta ?? 0) - (a.share_delta ?? 0) : b.change_pct - a.change_pct))
+    .map((sector) => ({
+      sector,
+      name: sector.name,
+      value: data.has_baseline ? sector.share_delta : sector.change_pct,
+      label: data.has_baseline ? `${signed(sector.share_delta, 2)} 點` : signed(sector.change_pct, 2, "%"),
+    }));
+  renderFlowChart($("#tw-flow"), flowRows, key, (row) => row.sector.name, pick);
   renderMap(
     $("#tw-map"),
-    sectors.filter((s) => s.share >= 0.15),
+    sectors.filter((s) => s.share >= (useThemes ? 0.4 : 0.15)),
     (s) => s.share,
     (s) => (data.has_baseline ? heat(twDelta(s), 1.5) : heat(s.change_pct, 3)),
     (s) => [
@@ -499,7 +545,7 @@ function renderTwDetail(sector, data) {
   box.append(
     table(
       [
-        { label: "股票", render: (s) => nameCell(s.name, `${s.code} · ${s.market}`, s.code) },
+        { label: "股票", render: (s) => nameCell(s.name, s.role ? `${s.code} · ${s.market} · ${s.role}` : `${s.code} · ${s.market}`, s.code) },
         { label: "股價", num: true, render: (s) => s.price.toLocaleString("zh-Hant") },
         { label: "漲跌", num: true, tone: (s) => s.change_pct, render: (s) => signed(s.change_pct, 2, "%") },
         { label: "成交（估）", num: true, render: (s) => money(s.value) },
@@ -539,6 +585,18 @@ function renderUs() {
     renderUs();
     scrollToDetail("#us-detail");
   };
+  renderFlowChart(
+    $("#us-flow"),
+    sectors.map((sector) => ({
+      sector,
+      name: sector.label || sector.name,
+      value: sector[`cmf${w}`],
+      label: signed(sector[`cmf${w}`], 2),
+    })),
+    key,
+    (row) => row.sector.symbol,
+    pick
+  );
   renderMap(
     $("#us-map"),
     sectors,
@@ -966,6 +1024,13 @@ for (const chip of document.querySelectorAll("#us-windows .chip")) {
   chip.addEventListener("click", () => {
     state.usWindow = Number(chip.dataset.window);
     renderUs();
+  });
+}
+for (const chip of document.querySelectorAll("#tw-groups .chip")) {
+  chip.addEventListener("click", () => {
+    state.twGroup = chip.dataset.group;
+    state.selected.tw = null;
+    renderTw();
   });
 }
 for (const chip of document.querySelectorAll(".subtabs .chip")) {

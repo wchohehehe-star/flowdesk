@@ -38,7 +38,13 @@
     <section id="view-tw" class="view">
       <div class="temp-bar" id="tw-temp"></div>
       <div class="stats" id="tw-stats"></div>
-      <p class="explain">格子大小是成交金額占比。紅色代表這個族群今天分到的成交金額比重比上一交易日多（資金移入），綠色代表變少（資金移出）。點格子看族群裡的股票。</p>
+      <div class="windows" id="tw-groups">
+        <span>分類</span>
+        <button type="button" class="chip active" data-group="theme">主題</button>
+        <button type="button" class="chip" data-group="industry">官方產業</button>
+      </div>
+      <p class="explain" id="tw-explain">長條是成交金額比重比上一交易日的變化。往右、紅色是資金移入；往左、綠色是資金移出。點一列看這個主題裡的股票。</p>
+      <div class="flow-chart" id="tw-flow"></div>
       <div class="map" id="tw-map"></div>
       <div class="flows">
         <div class="flow-box"><h2>資金移入</h2><ol id="tw-in"></ol></div>
@@ -57,7 +63,8 @@
         <button type="button" class="chip active" data-window="5">5 日</button>
         <button type="button" class="chip" data-window="20">20 日</button>
       </div>
-      <p class="explain">用 12 個產業 ETF 代表族群。資金流強度看每天收盤落在高低區間的哪裡、再用成交金額加權：收在高檔的量多就是買盤主導（紅），收在低檔的量多就是賣壓主導（綠）。</p>
+      <p class="explain">長條是資金流強度：收在當日高檔的量多就往右（紅），收在低檔的量多就往左（綠）。用 12 個產業 ETF 代表族群。點一列看成分股。</p>
+      <div class="flow-chart" id="us-flow"></div>
       <div class="map" id="us-map"></div>
       <div class="flows">
         <div class="flow-box"><h2>資金流入</h2><ol id="us-in"></ol></div>
