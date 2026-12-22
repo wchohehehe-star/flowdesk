@@ -534,6 +534,35 @@ function twReturn(sector, data) {
   return sector.change_pct;
 }
 
+function windowDelta(sector, days) {
+  const deltas = sector.share_deltas || [];
+  if (deltas.length >= days && deltas[days - 1] != null) return deltas[days - 1];
+  return days === 1 ? sector.share_delta : null;
+}
+
+function windowReturn(sector, days) {
+  const returns = sector.window_returns || [];
+  if (returns.length >= days && returns[days - 1] != null) return returns[days - 1];
+  return days === 1 ? sector.change_pct : null;
+}
+
+function sustainedInflow(sectors, data) {
+  const days = Math.min(5, Math.max(1, data.history_days || 1));
+  const hits = sectors
+    .map((sector) => {
+      const delta = windowDelta(sector, days);
+      const change = windowReturn(sector, days);
+      const start = (sector.share_path || [])[days - 1];
+      const yesterday = (sector.share_path || [])[0];
+      const ongoing = start == null || yesterday == null || sector.share_now == null || yesterday >= start;
+      return { sector, delta, change, ongoing };
+    })
+    .filter((item) => item.delta != null && item.delta >= 0.2 * days && item.change > 0 && item.ongoing)
+    .sort((a, b) => b.delta - a.delta)
+    .slice(0, 4);
+  return { days, hits };
+}
+
 function twSignal(sector, data) {
   const days = data ? twDays(data) : 1;
   const delta = twDelta(sector, data);
@@ -600,6 +629,14 @@ function renderTw() {
     $("#tw-explain").textContent = `長條是這個主題的成交金額比重，比${span}多了或少了幾個百分點。往右、紅色是資金移入；往左、綠色是資金移出。主題可以重疊，所以比重加總會超過 100%。點一列看股票。`;
   } else {
     $("#tw-explain").textContent = `長條是這個產業的成交金額比重，比${span}多了或少了幾個百分點。往右、紅色是資金移入；往左、綠色是資金移出。點一列看股票。`;
+  }
+  const recent = sustainedInflow(useThemes ? themes : data.sectors, data);
+  const hint = $("#tw-hint");
+  if (!recent.hits.length) {
+    hint.textContent = `近 ${recent.days} 個交易日，沒有${useThemes ? "主題" : "產業"}同時符合成交比重增加、而且價格也在漲。`;
+  } else {
+    const names = recent.hits.map((item) => `${item.sector.name}（${signed(item.delta, 2)} 點）`).join("、");
+    hint.textContent = `近 ${recent.days} 個交易日，資金持續移入的是 ${names}。這幾天成交比重比期初高，而且價格也在漲。拉桿上的近 1 日會把很小的一天變動也畫出來。`;
   }
   renderTemp($("#tw-temp"), data.temperature);
   renderFutures($("#tw-temp"), data.futures);
