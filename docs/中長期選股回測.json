@@ -8,18 +8,18 @@
   "horizons": {
     "1": {
       "n_dates": 31,
-      "avg_names": 59.1,
-      "avg_portfolio": 0.1682,
+      "avg_names": 59.6,
+      "avg_portfolio": 0.1667,
       "avg_spy": 0.1474,
-      "avg_excess": 0.0207,
-      "beat_share": 0.613
+      "avg_excess": 0.0193,
+      "beat_share": 0.581
     },
     "3": {
       "n_dates": 23,
-      "avg_names": 52.9,
-      "avg_portfolio": 0.4912,
+      "avg_names": 53.3,
+      "avg_portfolio": 0.4889,
       "avg_spy": 0.4805,
-      "avg_excess": 0.0107,
+      "avg_excess": 0.0084,
       "beat_share": 0.652
     }
   },

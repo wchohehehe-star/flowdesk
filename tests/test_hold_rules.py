@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from hold_rules import evaluate
-from hold_sec import _asof_rows, concept_rows, revenue_series_inconsistent, split_factor_after, ttm_from_rows
+from hold_sec import _asof_rows, concept_rows, liquid_funds, revenue_series_inconsistent, split_factor_after, ttm_from_rows
 
 
 def base_metrics(**overrides):
@@ -125,6 +125,107 @@ class HoldRuleTests(unittest.TestCase):
         self.assertEqual(result["bucket"], "nodata")
         statuses = {check["id"]: check["status"] for check in result["checks"]}
         self.assertEqual(statuses["dilution_1y"], "nodata")
+
+    def test_liquid_funds_use_same_day_marketable_securities(self):
+        facts = {"facts": {"us-gaap": {
+            "ShortTermInvestments": {"units": {"USD": [
+                {"end": "2026-09-30", "val": 420032000, "filed": "2026-11-05", "form": "10-Q"},
+            ]}},
+            "LongTermInvestments": {"units": {"USD": [
+                {"end": "2026-09-30", "val": 930684000, "filed": "2026-11-05", "form": "10-Q"},
+            ]}},
+            "Investments": {"units": {"USD": [
+                {"end": "2026-09-30", "val": 1582868000, "filed": "2026-11-05", "form": "10-Q"},
+            ]}},
+        }}}
+        funds = liquid_funds(facts, "2026-12-29", 513359000, "2026-09-30")
+        self.assertEqual(funds["value"], 513359000 + 420032000 + 930684000)
+        stale = {"facts": {"us-gaap": {
+            "AvailableForSaleSecuritiesDebtSecuritiesCurrent": {"units": {"USD": [
+                {"end": "2025-09-30", "val": 420850000, "filed": "2025-11-10", "form": "10-Q"},
+            ]}},
+        }}}
+        missing = liquid_funds(stale, "2026-12-29", 45799000, "2026-09-30")
+        self.assertTrue(missing["needs_check"])
+        self.assertIsNone(missing["value"])
+        old = {"facts": {"us-gaap": {
+            "ShortTermInvestments": {"units": {"USD": [
+                {"end": "2024-12-31", "val": 100, "filed": "2025-02-01", "form": "10-K"},
+            ]}},
+        }}}
+        gone = liquid_funds(old, "2026-12-29", 800_000_000, "2026-09-30")
+        self.assertFalse(gone["needs_check"])
+        self.assertEqual(gone["value"], 800_000_000)
+
+    def test_unmatched_investments_do_not_block_a_cash_only_pass(self):
+        debt = evaluate(base_metrics(cash=800_000_000, debt=100_000_000, liquid_needs_check=True, liquid_funds=None))
+        debt_check = next(check for check in debt["checks"] if check["id"] == "debt_cash")
+        self.assertEqual(debt_check["status"], "pass")
+        self.assertIn("只計現金", debt_check["detail"])
+        self.assertEqual(debt["bucket"], "pass")
+        runway = evaluate(base_metrics(
+            ocf_ttm=-10_000_000,
+            fcf_ttm=-20_000_000,
+            cash=80_000_000,
+            liquid_needs_check=True,
+            liquid_funds=None,
+        ))
+        runway_check = next(check for check in runway["checks"] if check["id"] == "runway")
+        self.assertEqual(runway_check["status"], "pass")
+        short = evaluate(base_metrics(
+            cash=10_000_000,
+            debt=100_000_000,
+            ocf_ttm=5_000_000,
+            liquid_needs_check=True,
+            liquid_funds=None,
+        ))
+        short_debt = next(check for check in short["checks"] if check["id"] == "debt_cash")
+        self.assertEqual(short_debt["status"], "nodata")
+
+    def test_smr_runway_counts_marketable_investments(self):
+        result = evaluate(base_metrics(
+            revenue_ttm=2_729_000,
+            ocf_ttm=-605_122_000,
+            fcf_ttm=-607_536_000,
+            net_income_ttm=-186_036_000,
+            cash=513_359_000,
+            liquid_funds=513_359_000 + 420_032_000 + 930_684_000,
+            cash_date="2026-09-30",
+        ))
+        runway = next(check for check in result["checks"] if check["id"] == "runway")
+        self.assertGreater(runway["value"], 2.9)
+        self.assertLess(runway["value"], 3.2)
+        self.assertIn("流動資金", runway["detail"])
+        self.assertNotIn("0.8", runway["detail"])
+
+    def test_rgti_runway_counts_available_for_sale_securities(self):
+        funds = 45_799_000 + 337_514_000 + 113_830_000
+        result = evaluate(base_metrics(
+            revenue_ttm=12_800_000,
+            ocf_ttm=-60_000_000,
+            fcf_ttm=-110_000_000,
+            net_income_ttm=-40_841_000,
+            cash=45_799_000,
+            liquid_funds=funds,
+            cash_date="2026-09-30",
+        ))
+        runway = next(check for check in result["checks"] if check["id"] == "runway")
+        self.assertGreater(runway["value"], 4.0)
+        self.assertNotIn("0.4 年", result["sentence"])
+
+    def test_positive_operating_cash_does_not_claim_money_runs_out(self):
+        result = evaluate(base_metrics(
+            ocf_ttm=168_300_000_000,
+            fcf_ttm=-46_890_000_000,
+            cash=55_783_000_000,
+            liquid_funds=55_783_000_000 + 58_443_000_000,
+            net_income_ttm=10_000_000_000,
+        ))
+        runway = next(check for check in result["checks"] if check["id"] == "runway")
+        self.assertEqual(runway["status"], "pass")
+        self.assertIn("資本支出很大", runway["detail"])
+        self.assertNotIn("還能撐", runway["detail"])
+        self.assertNotEqual(result["bucket"], "risk")
 
     def test_profitable_dilution_is_not_called_unprofitable(self):
         result = evaluate(base_metrics(net_income_ttm=3_000_000_000, dilution_1y=0.19))
