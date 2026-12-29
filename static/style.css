@@ -269,6 +269,8 @@ button:disabled { opacity: 0.6; cursor: wait; }
 .card-top { display: flex; justify-content: space-between; align-items: start; gap: 8px; }
 
 .table-wrap { border: 1px solid var(--line); border-radius: 12px; overflow: auto; background: var(--card); margin-top: 8px; }
+#broker-table table { width: 100%; min-width: 0; }
+#broker-table th, #broker-table td { white-space: normal; padding: 8px 6px; font-size: 13px; }
 table { width: 100%; border-collapse: collapse; min-width: 720px; }
 th, td { padding: 9px 11px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; font-size: 14px; }
 th { color: var(--muted); font-weight: 600; background: #fbfaf7; position: sticky; top: 0; }
