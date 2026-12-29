@@ -273,7 +273,35 @@ def _kept_position(quote_date: str) -> dict | None:
     return None
 
 
-def _position_or_note(notes: list[str], live_index: dict | None) -> dict | None:
+def pending_position() -> dict:
+    return {"status": "loading", "level": "讀取中", "reason": "持股水位讀取中。", "detail": ""}
+
+
+def failed_position(reason: str) -> dict:
+    return {"status": "error", "level": "暫時讀不到", "reason": reason, "detail": ""}
+
+
+def pending_futures() -> dict:
+    return {"status": "loading", "reason": "期貨法人資料讀取中。"}
+
+
+def failed_futures(reason: str) -> dict:
+    return {"status": "error", "reason": reason}
+
+
+def pending_session() -> dict:
+    return {"status": "loading", "reason": "開盤前後資料讀取中。"}
+
+
+def failed_session(reason: str) -> dict:
+    return {"status": "error", "reason": reason}
+
+
+def _section_ready(value: dict | None) -> bool:
+    return bool(value) and value.get("status") not in {"loading", "error"}
+
+
+def _position_or_note(notes: list[str], live_index: dict | None, quote_date: str = "") -> dict | None:
     try:
         tw_rows = CACHE.get("tw:twii-closes", 6 * 3600, load_twii_closes)
     except NETWORK_ERRORS as exc:
@@ -287,8 +315,21 @@ def _position_or_note(notes: list[str], live_index: dict | None) -> dict | None:
         notes.append(f"櫃買指數日線暫時讀不到，持股水位先只看加權指數（{exc}）")
         otc_rows = None
     position = market_position(tw_rows, otc_rows)
-    if position:
-        position["as_of"] = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    if not position:
+        return None
+    position["status"] = "ready"
+    position["as_of"] = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    tw_date = (tw_rows[-1]["date"] if tw_rows else "") or ""
+    otc_date = (otc_rows[-1]["date"] if otc_rows else "") or ""
+    position["data_date"] = tw_date
+    position["otc_data_date"] = otc_date or None
+    stale = bool(quote_date and tw_date and tw_date < quote_date)
+    if stale or (quote_date and otc_date and otc_date < quote_date):
+        label = f"指數資料日 {tw_date}"
+        if otc_date:
+            label += f"，櫃買指數資料日 {otc_date}"
+        position["detail"] = ((position.get("detail") or "") + " " + label + "。").strip()
+        notes.append(f"持股水位使用的指數資料日是 {tw_date}，不是 {quote_date}。")
     return position
 
 
@@ -880,24 +921,37 @@ def build_tw_sectors() -> dict:
     generated_at = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
     futures = _call_with_timeout(lambda: _futures_or_note(notes), 8, None)
     session_view = _call_with_timeout(lambda: build_session_view(quotes, notes), 8, None)
-    position = _call_with_timeout(lambda: _position_or_note(notes, _live_index()), 8, None)
-    if position:
+    position = _call_with_timeout(lambda: _position_or_note(notes, _live_index(), quote_date), 8, None)
+    if _section_ready(position):
         _remember_position(quote_date, position, generated_at)
     else:
         previous_position = _kept_position(quote_date)
-        if previous_position:
+        if previous_position and _section_ready(previous_position):
             position = _keep_position(previous_position, previous_position.get("as_of") or generated_at)
             notes.append(f"持股水位沿用 {position.get('as_of')} 的結果，這次指數沒讀到。")
-    if futures is None:
+        elif position is None:
+            position = pending_position()
+            notes.append("持股水位讀取中。")
+        else:
+            position = failed_position("持股水位暫時讀不到。")
+    if not _section_ready(futures):
         with _BOARD_LOCK:
             previous_board = _BOARD.get("payload") or {}
-        if previous_board.get("quote_date") == quote_date and previous_board.get("futures"):
+        if previous_board.get("quote_date") == quote_date and _section_ready(previous_board.get("futures")):
             futures = previous_board.get("futures")
-    if session_view is None:
+        elif futures is None:
+            futures = pending_futures()
+        else:
+            futures = failed_futures("期貨法人資料暫時讀不到。")
+    if not _section_ready(session_view):
         with _BOARD_LOCK:
             previous_board = _BOARD.get("payload") or {}
-        if previous_board.get("quote_date") == quote_date and previous_board.get("session_view"):
+        if previous_board.get("quote_date") == quote_date and _section_ready(previous_board.get("session_view")):
             session_view = previous_board.get("session_view")
+        elif session_view is None:
+            session_view = pending_session()
+        else:
+            session_view = failed_session("開盤前後資料暫時讀不到。")
     _LAST_BUILD.clear()
     _LAST_BUILD.update({
         "quote_date": quote_date,
@@ -950,6 +1004,10 @@ def build_tw_sectors() -> dict:
         "theme_as_of": theme_as_of,
         "history_days": len(windows),
         "history_dates": [window["date"] for window in windows],
+        "sections_pending": any(
+            (item or {}).get("status") == "loading"
+            for item in (position, futures, session_view)
+        ),
     })
 
 
@@ -1089,14 +1147,14 @@ def _keep_same_day_sections(current: dict | None, chosen: dict | None) -> dict |
         return chosen
     kept = dict(chosen)
     if current and current.get("quote_date") and current.get("quote_date") == kept.get("quote_date"):
-        if kept.get("position") is None and current.get("position"):
+        if not _section_ready(kept.get("position")) and _section_ready(current.get("position")):
             kept["position"] = _keep_position(current["position"], current["position"].get("as_of") or current.get("generated_at") or "")
             notes = list(kept.get("notes") or [])
             notes.append(f"持股水位沿用 {kept['position'].get('as_of')} 的結果，這次指數沒讀到。")
             kept["notes"] = notes
-        if kept.get("futures") is None and current.get("futures"):
+        if not _section_ready(kept.get("futures")) and _section_ready(current.get("futures")):
             kept["futures"] = current.get("futures")
-        if kept.get("session_view") is None and current.get("session_view"):
+        if not _section_ready(kept.get("session_view")) and _section_ready(current.get("session_view")):
             kept["session_view"] = current.get("session_view")
     kept["notes"] = unique_notes(kept.get("notes") or [])
     return kept
@@ -1319,6 +1377,8 @@ def _refresh_sectors_background() -> None:
         _schedule_missing_market_retry(chosen)
         if not chosen.get("live") and not chosen.get("has_institutions"):
             retry_missing_institutions(chosen.get("quote_date") or "")
+        if chosen.get("sections_pending") or not _section_ready(chosen.get("position")) or not _section_ready(chosen.get("futures")) or not _section_ready(chosen.get("session_view")):
+            _start_section_refresh(chosen.get("quote_date") or "")
     except Exception as exc:
         print(f"[tw] background refresh failed: {exc}")
         with _BOARD_LOCK:
@@ -1338,6 +1398,127 @@ def _refresh_sectors_background() -> None:
 
 
 _RETRY = {"delay": 30.0, "next_at": 0.0}
+_SECTION_JOB = {"running": False, "delay": 15.0, "next_at": 0.0, "quote_date": ""}
+_SECTION_LOCK = threading.Lock()
+
+
+def _board_sections_pending(payload: dict | None) -> bool:
+    if not payload:
+        return False
+    return any(
+        not _section_ready(payload.get(key))
+        for key in ("position", "futures", "session_view")
+    )
+
+
+def _apply_board_sections(quote_date: str, updates: dict) -> None:
+    with _BOARD_LOCK:
+        current = _BOARD.get("payload")
+        if not current or current.get("quote_date") != quote_date:
+            return
+        updated = dict(current)
+        for key in ("position", "futures", "session_view"):
+            if key in updates:
+                updated[key] = updates[key]
+        notes = [
+            note
+            for note in (updated.get("notes") or [])
+            if note not in {"持股水位讀取中。"}
+        ]
+        if _section_ready(updated.get("position")):
+            notes = [note for note in notes if "持股水位暫時讀不到" not in str(note) and "加權指數日線暫時讀不到" not in str(note)]
+        updated["notes"] = unique_notes(notes)
+        updated["sections_pending"] = _board_sections_pending(updated)
+        chosen = complete_board(updated)
+        _BOARD["payload"] = chosen
+        _BOARD["status"] = "ready"
+        _BOARD["error"] = ""
+        _BOARD["updated_at"] = chosen.get("generated_at")
+    CACHE._items["tw:sectors"] = (__import__("time").time(), chosen)
+    _write_sector_snapshot(chosen)
+
+
+def _refresh_board_sections(quote_date: str) -> bool:
+    notes: list[str] = []
+    updates = {}
+    quotes = dict((_LAST_BUILD.get("quotes") or {}) if _LAST_BUILD.get("quote_date") == quote_date else {})
+    try:
+        position = _position_or_note(notes, _live_index(), quote_date)
+    except Exception:
+        position = None
+    with _BOARD_LOCK:
+        current = dict(_BOARD.get("payload") or {})
+    if _section_ready(position):
+        updates["position"] = position
+        _remember_position(quote_date, position, position.get("as_of") or "")
+    elif current.get("quote_date") == quote_date and _section_ready(current.get("position")):
+        updates["position"] = current.get("position")
+    else:
+        updates["position"] = failed_position("持股水位暫時讀不到。")
+    try:
+        futures = _futures_or_note(notes)
+    except Exception:
+        futures = None
+    if _section_ready(futures):
+        updates["futures"] = futures
+    elif current.get("quote_date") == quote_date and _section_ready(current.get("futures")):
+        updates["futures"] = current.get("futures")
+    else:
+        updates["futures"] = failed_futures("期貨法人資料暫時讀不到。")
+    try:
+        session_view = build_session_view(quotes, notes) if quotes else None
+    except Exception:
+        session_view = None
+    if _section_ready(session_view):
+        updates["session_view"] = session_view
+    elif current.get("quote_date") == quote_date and _section_ready(current.get("session_view")):
+        updates["session_view"] = current.get("session_view")
+    else:
+        updates["session_view"] = failed_session("開盤前後資料暫時讀不到。")
+    _apply_board_sections(quote_date, updates)
+    with _BOARD_LOCK:
+        current = _BOARD.get("payload") or {}
+    return current.get("quote_date") == quote_date and not _board_sections_pending(current) and all(
+        _section_ready(current.get(key)) for key in ("position", "futures", "session_view")
+    )
+
+
+def _start_section_refresh(quote_date: str) -> None:
+    if not quote_date:
+        return
+    now = __import__("time").time()
+    with _SECTION_LOCK:
+        if _SECTION_JOB["running"]:
+            return
+        if _SECTION_JOB.get("quote_date") == quote_date and now < float(_SECTION_JOB.get("next_at") or 0):
+            return
+        _SECTION_JOB["running"] = True
+        _SECTION_JOB["quote_date"] = quote_date
+
+    def _run():
+        try:
+            done = _refresh_board_sections(quote_date)
+            with _SECTION_LOCK:
+                if done:
+                    _SECTION_JOB["delay"] = 15.0
+                    _SECTION_JOB["next_at"] = 0.0
+                else:
+                    delay = float(_SECTION_JOB.get("delay") or 15.0)
+                    _SECTION_JOB["next_at"] = __import__("time").time() + delay
+                    _SECTION_JOB["delay"] = min(delay * 2, 180.0)
+        finally:
+            with _SECTION_LOCK:
+                _SECTION_JOB["running"] = False
+        with _BOARD_LOCK:
+            current = _BOARD.get("payload") or {}
+        if current.get("quote_date") == quote_date and not all(_section_ready(current.get(key)) for key in ("position", "futures", "session_view")):
+            delay = float(_SECTION_JOB.get("delay") or 15.0)
+            def _later():
+                __import__("time").sleep(delay)
+                _start_section_refresh(quote_date)
+            threading.Thread(target=_later, daemon=True).start()
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def _official_otc_arrived() -> None:

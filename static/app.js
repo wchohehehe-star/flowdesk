@@ -249,7 +249,14 @@ function contracts(value) {
 function renderFutures(target, futures) {
   const old = target.querySelector(".futures-line");
   if (old) old.remove();
-  if (!futures) return;
+  if (!futures || futures.status === "loading" || futures.status === "error") {
+    target.append(el(
+      "div",
+      "muted futures-line",
+      (futures && futures.reason) || "期貨法人資料暫時讀不到。"
+    ));
+    return;
+  }
   const tx = futures.tx || {};
   const electronics = futures.electronics || {};
   const txChange = tx.oi_change == null ? "" : `，未平倉比前次 ${contracts(tx.oi_change)}`;
@@ -263,7 +270,13 @@ function renderFutures(target, futures) {
 
 function renderSession(target, view) {
   target.replaceChildren();
-  if (!view) return;
+  if (!view || view.status === "loading" || view.status === "error") {
+    const box = el("div", "session-card");
+    box.append(el("h2", "", "開盤前後"));
+    box.append(el("p", "muted", (view && view.reason) || "開盤前後資料暫時讀不到。"));
+    target.append(box);
+    return;
+  }
   const night = view.night;
   const range = view.range;
   const index = view.index;
@@ -303,15 +316,18 @@ function renderSession(target, view) {
 
 function renderPosition(target, position) {
   target.replaceChildren();
-  if (!position) {
-    target.hidden = true;
-    return;
-  }
   target.hidden = false;
   const head = el("div", "temp-head");
+  if (!position || position.status === "loading" || position.status === "error") {
+    const level = (position && position.level) || "暫時讀不到";
+    head.append(el("strong", "", `持股水位：${level}`));
+    target.append(head, el("div", "", (position && position.reason) || "持股水位暫時讀不到。"));
+    return;
+  }
   head.append(el("strong", "", `持股水位：${position.level}`));
   target.append(head, el("div", "", position.reason || ""));
   if (position.detail) target.append(el("div", "muted", position.detail));
+  if (position.data_date) target.append(el("div", "muted", `指數資料日 ${position.data_date}${position.otc_data_date ? `，櫃買 ${position.otc_data_date}` : ""}`));
   target.append(el("div", "muted", "水位看加權指數和櫃買指數相對十日線、月線、季線的位置。這是研究用的整理，不是買賣建議。"));
 }
 
@@ -1496,7 +1512,7 @@ async function load(view, quiet = false) {
       $("#status").textContent = payload.stale
         ? `先顯示上次資料（${payload.stale_generated_at || payload.generated_at}），新資料讀取中。`
         : `更新時間 ${payload.generated_at}`;
-      if (payload.stale || payload.status === "loading" || payload.status === "preliminary" || payload.refreshing) {
+      if (payload.stale || payload.status === "loading" || payload.status === "preliminary" || payload.refreshing || payload.sections_pending) {
         setTimeout(() => {
           if (state.view === view) load(view, true);
         }, 2500);
