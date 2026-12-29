@@ -36,6 +36,10 @@ class DataApiAuthTests(unittest.TestCase):
             os.environ["FLOWDESK_API_TOKEN"] = cls._old_token
         app.PASSWORD = cls._old_password
 
+    def setUp(self):
+        import app as app_module
+        app_module._API_FAILS.clear()
+
     def _request(self, path, headers=None, method="GET"):
         request = urllib.request.Request(self.base + path, headers=headers or {}, method=method)
         try:

@@ -884,6 +884,8 @@ def get_stock_chart(code: str, b: str = "", bhid: str = "", broker_name: str = "
         recent = bars[-750:]
         net_by_date: dict[str, int] = {}
         if b and bhid:
+            if not re.fullmatch(r"[0-9A-Za-z]{1,12}", b) or not re.fullmatch(r"[0-9A-Za-z]{1,12}", bhid):
+                raise ValueError("分點代號不正確")
             now = datetime.now(TW_TZ).date()
             end_str = f"{now.year}-{now.month}-{now.day}"
             start = now - timedelta(days=1100)

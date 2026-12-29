@@ -862,44 +862,77 @@ def load_official_close(day: date, companies: dict[str, dict], on_listed=None) -
     quotes: dict[str, dict] = {}
     listed_date = ""
     otc_date = ""
-    try:
-        listed_date, rows = load_listed(day)
-        if listed_date != day.isoformat():
-            notes.append(f"上市官方收盤日期是 {listed_date}，不是要求的 {day.isoformat()}，沒有拿來當今天的資料。")
-            listed_date = ""
-        else:
-            for row in rows:
-                quotes[row["code"]] = _quote_from_close(row["close"], row["change_pct"], row["trade_value"])
-            if on_listed:
-                on_listed(dict(quotes), listed_date, list(notes))
-    except NETWORK_ERRORS as exc:
-        notes.append(f"上市官方收盤尚未取得（{exc}）")
-    try:
-        otc_date, values, closes = load_otc_session(day)
-        if otc_date != day.isoformat():
-            notes.append(f"上櫃官方收盤日期是 {otc_date}，不是要求的 {day.isoformat()}，沒有拿來當今天的資料。")
-            otc_date = ""
-        elif listed_date and otc_date != listed_date:
-            notes.append(f"上市收盤日 {listed_date} 與上櫃收盤日 {otc_date} 不同，沒有混在一起。")
-        else:
-            prev_closes = {}
-            for prev_day in recent_days(8, day - timedelta(days=1)):
-                session = load_session(prev_day)
-                if session and session.get("closes"):
-                    prev_closes = session["closes"]
-                    break
-            for code, close in closes.items():
-                prev = prev_closes.get(code) or close
-                quotes[code] = {
-                    "price": close,
-                    "prev": prev,
-                    "open": None,
-                    "high": close,
-                    "low": close,
-                    "value": values.get(code) or 0,
-                }
-    except NETWORK_ERRORS as exc:
-        notes.append(f"上櫃官方收盤尚未取得（{exc}）")
+    kept = kept_official_close(day.isoformat())
+    if kept["listed"] and kept["listed_date"] == day.isoformat():
+        quotes.update(kept["listed"])
+        listed_date = kept["listed_date"]
+        notes.append(f"上市官方收盤沿用已核對的 {listed_date} 資料，沒有重抓。")
+        if on_listed:
+            on_listed(dict(quotes), listed_date, list(notes))
+    else:
+        try:
+            listed_date, rows = load_listed(day)
+            if listed_date != day.isoformat():
+                notes.append(f"上市官方收盤日期是 {listed_date}，不是要求的 {day.isoformat()}，沒有拿來當今天的資料。")
+                listed_date = ""
+            else:
+                listed_quotes = {}
+                for row in rows:
+                    listed_quotes[row["code"]] = _quote_from_close(row["close"], row["change_pct"], row["trade_value"])
+                quotes.update(listed_quotes)
+                remember_official_close(day.isoformat(), "listed", listed_quotes, "official_close")
+                if on_listed:
+                    on_listed(dict(quotes), listed_date, list(notes))
+        except NETWORK_ERRORS as exc:
+            notes.append(f"上市官方收盤尚未取得（{exc}）")
+    otc_source = ""
+    if kept["otc"] and kept["otc_date"] == day.isoformat() and kept.get("otc_source") == "official_close":
+        quotes.update(kept["otc"])
+        otc_date = kept["otc_date"]
+        otc_source = "official_close"
+        notes.append(f"上櫃官方收盤沿用已核對的 {otc_date} 資料，沒有重抓。")
+    else:
+        try:
+            otc_date, values, closes = load_otc_session(day)
+            if otc_date != day.isoformat():
+                notes.append(f"上櫃官方收盤日期是 {otc_date}，不是要求的 {day.isoformat()}，沒有拿來當今天的資料。")
+                otc_date = ""
+            elif listed_date and otc_date != listed_date:
+                notes.append(f"上市收盤日 {listed_date} 與上櫃收盤日 {otc_date} 不同，沒有混在一起。")
+                otc_date = ""
+            else:
+                prev_closes = {}
+                for prev_day in recent_days(8, day - timedelta(days=1)):
+                    session = load_session(prev_day)
+                    if session and session.get("closes"):
+                        prev_closes = session["closes"]
+                        break
+                otc_quotes = {}
+                for code, close in closes.items():
+                    prev = prev_closes.get(code) or close
+                    otc_quotes[code] = {
+                        "price": close,
+                        "prev": prev,
+                        "open": None,
+                        "high": close,
+                        "low": close,
+                        "value": values.get(code) or 0,
+                    }
+                quotes.update(otc_quotes)
+                remember_official_close(day.isoformat(), "otc", otc_quotes, "official_close")
+                otc_source = "official_close"
+        except NETWORK_ERRORS as exc:
+            notes.append(f"上櫃官方收盤尚未取得（{exc}）")
+            try:
+                fallback = load_otc_mis_fallback(day.isoformat(), companies)
+            except NETWORK_ERRORS as fallback_exc:
+                fallback = {}
+                notes.append(f"上櫃 MIS 備援也讀不到（{fallback_exc}）")
+            if fallback:
+                quotes.update(fallback)
+                otc_date = day.isoformat()
+                otc_source = "mis_fallback"
+                notes.append("上櫃官方收盤讀不到，上櫃改用 MIS 最後行情。這不是櫃買官方收盤統計。")
     if listed_date and not otc_date:
         notes.append(f"目前顯示上市官方收盤 {listed_date}。上櫃官方收盤還沒對上同一天。")
     elif otc_date and not listed_date:
@@ -909,9 +942,10 @@ def load_official_close(day: date, companies: dict[str, dict], on_listed=None) -
     if not quotes:
         raise RuntimeError("今日官方收盤尚未公布")
     coverage = coverage_report(companies, quotes, failed_batches=0, batch_count=0)
-    coverage["source"] = "official_close"
+    coverage["source"] = "official_close" if otc_source != "mis_fallback" else "official_close+mis_otc"
     coverage["listed_date"] = listed_date
     coverage["otc_date"] = otc_date
+    coverage["otc_source"] = otc_source
     if listed_date and otc_date and listed_date != otc_date:
         coverage["trustworthy"] = False
         coverage["date_mismatch"] = True
@@ -1009,6 +1043,47 @@ def load_baseline(before_iso: str) -> tuple[dict[str, float], str | None, list[s
     return values, base_date, notes
 
 
+_CLOSE_LOCK = threading.Lock()
+_CLOSE_KEEP: dict[str, dict] = {}
+
+
+def kept_official_close(day_iso: str) -> dict:
+    with _CLOSE_LOCK:
+        kept = _CLOSE_KEEP.get(day_iso) or {}
+        return {
+            "listed": dict(kept.get("listed") or {}),
+            "otc": dict(kept.get("otc") or {}),
+            "listed_date": kept.get("listed_date") or "",
+            "otc_date": kept.get("otc_date") or "",
+            "otc_source": kept.get("otc_source") or "",
+        }
+
+
+def remember_official_close(day_iso: str, market: str, quotes: dict, source: str) -> None:
+    if not quotes:
+        return
+    with _CLOSE_LOCK:
+        slot = _CLOSE_KEEP.setdefault(day_iso, {})
+        previous = slot.get(market) or {}
+        if len(quotes) < len(previous):
+            return
+        slot[market] = dict(quotes)
+        slot[f"{market}_date"] = day_iso
+        if market == "otc":
+            slot["otc_source"] = source
+
+
+def load_otc_mis_fallback(day_iso: str, companies: dict[str, dict]) -> dict[str, dict]:
+    """Last MIS prints for OTC names. This is not the official TPEx close."""
+    subset = {code: info for code, info in companies.items() if info.get("ex") == "otc"}
+    if not subset:
+        return {}
+    quotes, quote_date, _time, _notes, _coverage = load_live_quotes(subset)
+    if quote_date and quote_date != day_iso:
+        return {}
+    return {code: quote for code, quote in quotes.items() if companies.get(code, {}).get("ex") == "otc"}
+
+
 def load_otc_session(day: date) -> tuple[str, dict[str, float], dict[str, float]]:
     """OTC trade value and close for one past session."""
     url = (
@@ -1019,8 +1094,8 @@ def load_otc_session(day: date) -> tuple[str, dict[str, float], dict[str, float]
     last_error = None
     pool = ThreadPoolExecutor(max_workers=1)
     try:
-        future = pool.submit(fetch_json, url, 18)
-        payload = future.result(timeout=20)
+        future = pool.submit(fetch_json, url, 60)
+        payload = future.result(timeout=65)
     except Exception as exc:
         last_error = exc
     finally:

@@ -464,6 +464,10 @@ def build_tw_sectors() -> dict:
         _publish_progress("official_close")
         try:
             def _listed_ready(listed_quotes, listed_date, listed_notes):
+                with _BOARD_LOCK:
+                    current = _BOARD.get("payload")
+                    if current and current.get("quote_date") and current.get("status") == "ready":
+                        return
                 cov = coverage_report(companies, listed_quotes, 0, 0)
                 cov["source"] = "official_close"
                 cov["listed_date"] = listed_date
@@ -511,6 +515,10 @@ def build_tw_sectors() -> dict:
             notes.append("即時與今日官方收盤都讀不到，目前顯示前一交易日收盤。")
     notes += quote_notes
     with _BOARD_LOCK:
+        current_ready = _BOARD.get("payload")
+        keep_ready = bool(current_ready and current_ready.get("status") == "ready" and current_ready.get("quote_date"))
+    if not keep_ready:
+      with _BOARD_LOCK:
         _BOARD["payload"] = {
             "market": "tw",
             "status": "loading",
@@ -708,8 +716,55 @@ def _read_sector_snapshot() -> dict | None:
     return None
 
 
+def _coverage_received(payload: dict | None) -> int:
+    if not payload:
+        return 0
+    return int((payload.get("coverage") or {}).get("received") or 0)
+
+
+def choose_snapshot(current: dict | None, incoming: dict | None) -> dict | None:
+    """Keep the more complete same-session board. Newer sessions may replace it."""
+    if not incoming:
+        return current
+    if not current or not current.get("quote_date"):
+        return incoming
+    if not incoming.get("quote_date"):
+        return current
+    if incoming["quote_date"] > current["quote_date"]:
+        return incoming
+    if incoming["quote_date"] < current["quote_date"]:
+        return current
+    current_close = current.get("quote_time") == "收盤" and str(current.get("data_source") or "").startswith("official")
+    incoming_close = incoming.get("quote_time") == "收盤" and str(incoming.get("data_source") or "").startswith("official")
+    if current_close and not incoming_close:
+        return current
+    if _coverage_received(incoming) < _coverage_received(current):
+        kept = dict(current)
+        notes = list(kept.get("notes") or [])
+        notes.append(
+            f"這次更新讀到的檔數比較少（{ _coverage_received(incoming) } / { _coverage_received(current) }），"
+            f"仍顯示 {kept.get('generated_at')} 的資料，沒有改成比較不完整的結果。"
+        )
+        kept["notes"] = notes
+        kept["refresh_kept"] = True
+        return kept
+    if (
+        not incoming_close
+        and current.get("quote_time")
+        and incoming.get("quote_time")
+        and incoming.get("quote_time") < current.get("quote_time")
+        and incoming.get("quote_time") != "收盤"
+    ):
+        return current
+    return incoming
+
+
 def _write_sector_snapshot(payload: dict) -> None:
     if not payload.get("rankings_valid"):
+        return
+    previous = _read_sector_snapshot()
+    chosen = choose_snapshot(previous, payload)
+    if chosen is not payload:
         return
     SECTOR_LAST.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -770,13 +825,17 @@ def _refresh_sectors_background() -> None:
     global _REFRESHING
     try:
         payload = build_tw_sectors()
-        CACHE._items["tw:sectors"] = (__import__("time").time(), payload)
-        _write_sector_snapshot(payload)
         with _BOARD_LOCK:
-            _BOARD["payload"] = payload
+            current = _BOARD.get("payload")
+        chosen = choose_snapshot(current if current and current.get("sectors") else None, payload) or payload
+        CACHE._items["tw:sectors"] = (__import__("time").time(), chosen)
+        _write_sector_snapshot(chosen)
+        with _BOARD_LOCK:
+            _BOARD["payload"] = chosen
             _BOARD["status"] = "ready"
             _BOARD["error"] = ""
-            _BOARD["updated_at"] = payload.get("generated_at")
+            _BOARD["updated_at"] = chosen.get("generated_at")
+        _schedule_missing_market_retry(chosen)
     except Exception as exc:
         print(f"[tw] background refresh failed: {exc}")
         with _BOARD_LOCK:
@@ -795,6 +854,30 @@ def _refresh_sectors_background() -> None:
             _REFRESHING = False
 
 
+_RETRY = {"delay": 30.0, "next_at": 0.0}
+
+
+def _schedule_missing_market_retry(payload: dict) -> None:
+    coverage = payload.get("coverage") or {}
+    missing_otc = (coverage.get("otc_received") or 0) < max(1, int((coverage.get("otc_requested") or 0) * 0.75))
+    missing_listed = (coverage.get("listed_received") or 0) < max(1, int((coverage.get("listed_requested") or 0) * 0.75))
+    if not missing_otc and not missing_listed:
+        _RETRY["delay"] = 30.0
+        return
+    now = __import__("time").time()
+    if now < _RETRY["next_at"]:
+        return
+    delay = _RETRY["delay"]
+    _RETRY["next_at"] = now + delay
+    _RETRY["delay"] = min(delay * 2, 180.0)
+
+    def _later():
+        __import__("time").sleep(delay)
+        _start_refresh()
+
+    threading.Thread(target=_later, daemon=True).start()
+
+
 def _start_refresh() -> bool:
     global _REFRESHING
     with _REFRESH_LOCK:
@@ -802,7 +885,9 @@ def _start_refresh() -> bool:
             return False
         _REFRESHING = True
     with _BOARD_LOCK:
-        _BOARD["status"] = "loading"
+        ready = _BOARD.get("payload")
+        if not (ready and ready.get("status") == "ready" and ready.get("quote_date")):
+            _BOARD["status"] = "loading"
         _BOARD["error"] = ""
         _BOARD["started_at"] = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
         _BOARD["stage"] = "starting"
@@ -818,26 +903,25 @@ def get_tw_sectors() -> dict:
         current = _BOARD.get("payload")
         status = _BOARD.get("status")
         error = _BOARD.get("error") or ""
-    if current and status == "ready":
+    if current and current.get("quote_date") and current.get("sectors"):
         age_ok = CACHE._fresh("tw:sectors", LIVE_TTL)
-        if age_ok:
+        if age_ok and status == "ready":
             return current
+        _start_refresh()
+        kept = dict(current)
+        kept["refreshing"] = True
+        kept["status"] = "ready"
+        notes = list(kept.get("notes") or [])
+        notes.insert(0, f"仍顯示 {kept.get('generated_at')} 的資料，背景正在更新。這不是比較新的行情。")
+        kept["notes"] = notes
+        return kept
     if status == "error" and error and not current:
         return loading_payload(error)
     _start_refresh()
-    if current and current.get("quote_date") and status == "loading":
+    if current and current.get("quote_date"):
         partial = dict(current)
         partial["status"] = "loading"
         return partial
-    if current:
-        stale = dict(current)
-        stale["stale"] = True
-        stale["status"] = "loading"
-        stale["stale_generated_at"] = current.get("generated_at")
-        notes = list(stale.get("notes") or [])
-        notes.insert(0, f"先顯示上次資料（{current.get('generated_at')}），新資料讀取中。這不是此刻的即時結果。")
-        stale["notes"] = notes
-        return stale
     if status == "error" and error:
         return loading_payload(error)
     return loading_payload()

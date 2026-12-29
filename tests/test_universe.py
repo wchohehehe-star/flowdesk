@@ -139,9 +139,11 @@ class StaleSectorDisclosureTests(unittest.TestCase):
     def test_stale_snapshot_is_disclosed(self):
         snapshot = {
             "generated_at": "2026-12-29 13:00:00",
+            "quote_date": "2026-12-29",
             "coverage": {"trustworthy": True, "otc_missing": False},
             "rankings_valid": True,
             "notes": [],
+            "sectors": [{"name": "x"}],
             "total_value": 1,
         }
         with patch.object(tw_sectors, "_start_refresh", return_value=True), patch.object(
@@ -151,9 +153,9 @@ class StaleSectorDisclosureTests(unittest.TestCase):
             tw_sectors._BOARD["status"] = "ready"
             tw_sectors._BOARD["error"] = ""
             payload = tw_sectors.get_tw_sectors()
-        self.assertTrue(payload["stale"])
-        self.assertEqual(payload["stale_generated_at"], "2026-12-29 13:00:00")
-        self.assertTrue(any("上次資料" in note and "13:00:00" in note for note in payload["notes"]))
+        self.assertTrue(payload["refreshing"])
+        self.assertEqual(payload["generated_at"], "2026-12-29 13:00:00")
+        self.assertTrue(any("仍顯示" in note and "13:00:00" in note for note in payload["notes"]))
         tw_sectors._BOARD["payload"] = None
         tw_sectors._BOARD["status"] = "idle"
 

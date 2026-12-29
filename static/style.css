@@ -67,13 +67,16 @@ button {
 button:hover { border-color: var(--accent); }
 button:disabled { opacity: 0.6; cursor: wait; }
 
-.logout {
+.logout { margin: 0; }
+.logout button {
   color: var(--muted);
   font-size: 13px;
-  text-decoration: none;
+  background: none;
+  border: 0;
+  padding: 0;
   white-space: nowrap;
 }
-.logout:hover { color: var(--ink); }
+.logout button:hover { color: var(--ink); }
 
 .detail form label { display: block; font-weight: 650; margin-bottom: 6px; }
 .detail form input[type="password"] {

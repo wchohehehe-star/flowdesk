@@ -99,6 +99,16 @@ function el(tag, className, text) {
   return node;
 }
 
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[ch]));
+}
+
 function money(value) {
   if (value == null) return "—";
   const yi = value / 1e8;
@@ -373,11 +383,11 @@ function renderChartSvg(data, startIdx = 0, endIdx = null) {
       const h = (Math.abs(bk.net) / maxAbs) * (barH / 2 - 4);
       const y = bk.net > 0 ? midY - h : midY;
       const color = bk.net > 0 ? "#c0392b" : "#1e8449";
-      return `<rect x="${(bx - bw / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, h).toFixed(1)}" fill="${color}" opacity="0.85"><title>${bk.date} ${bk.net > 0 ? "+" : ""}${bk.net}張</title></rect>`;
+      return `<rect x="${(bx - bw / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1, h).toFixed(1)}" fill="${color}" opacity="0.85"><title>${escapeHtml(bk.date)} ${bk.net > 0 ? "+" : ""}${bk.net}張</title></rect>`;
     }).join("");
     brokerSvg = `
       <line x1="${padL}" y1="${midY}" x2="${W - padR}" y2="${midY}" stroke="#d9c8b0" stroke-dasharray="3,3" />
-      <text x="${padL}" y="${barTop - 6}" font-size="11" fill="#6b5e4e">${data.broker} ${bucket > 1 ? "每週(5日合計)買賣超" : "每日買賣超"}（紅買／綠賣，最大 ${maxAbs.toLocaleString("zh-Hant")} 張）</text>
+      <text x="${padL}" y="${barTop - 6}" font-size="11" fill="#6b5e4e">${escapeHtml(data.broker)} ${bucket > 1 ? "每週(5日合計)買賣超" : "每日買賣超"}（紅買／綠賣，最大 ${maxAbs.toLocaleString("zh-Hant")} 張）</text>
       ${bars}`;
   }
 
@@ -391,8 +401,8 @@ function renderChartSvg(data, startIdx = 0, endIdx = null) {
     <path d="${lineD}" fill="none" stroke="${stroke}" stroke-width="2" />
     ${supportInView ? `<line x1="${padL}" y1="${yPrice(support).toFixed(1)}" x2="${W - padR}" y2="${yPrice(support).toFixed(1)}" stroke="#8a4b08" stroke-dasharray="5,4" />
     <text x="${W - padR}" y="${(yPrice(support) - 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#8a4b08">支撐 ${support}</text>` : ""}
-    <text x="${padL}" y="${padT + priceH + 14}" font-size="11" fill="#6b5e4e">${pts[0].date}</text>
-    <text x="${W - padR}" y="${padT + priceH + 14}" text-anchor="end" font-size="11" fill="#6b5e4e">${pts[pts.length - 1].date}</text>
+    <text x="${padL}" y="${padT + priceH + 14}" font-size="11" fill="#6b5e4e">${escapeHtml(pts[0].date)}</text>
+    <text x="${W - padR}" y="${padT + priceH + 14}" text-anchor="end" font-size="11" fill="#6b5e4e">${escapeHtml(pts[pts.length - 1].date)}</text>
     ${brokerSvg}
   </svg>`;
   return wrap;

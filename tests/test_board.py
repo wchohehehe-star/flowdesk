@@ -80,6 +80,87 @@ class BoardColdStartTests(unittest.TestCase):
         self.assertTrue(coverage["provisional"])
         self.assertLess(coverage["ratio"], 0.95)
 
+    def _board(self, date, received, otc, quote_time="收盤", source="official_close", generated="2026-12-29 15:00:00"):
+        return {
+            "generated_at": generated,
+            "quote_date": date,
+            "quote_time": quote_time,
+            "status": "ready",
+            "data_source": source,
+            "rankings_valid": otc > 0 and received > 1500,
+            "coverage": {"received": received, "otc_received": otc, "listed_received": received - otc},
+            "sectors": [{"name": "x"}],
+            "notes": [],
+            "total_value": received,
+        }
+
+    def test_complete_board_survives_later_otc_failure(self):
+        complete = self._board("2026-12-29", 1961, 874)
+        weaker = self._board("2026-12-29", 1087, 0, generated="2026-12-29 15:01:00")
+        chosen = tw_sectors.choose_snapshot(complete, weaker)
+        self.assertEqual(chosen["coverage"]["otc_received"], 874)
+        self.assertEqual(chosen["total_value"], 1961)
+        self.assertTrue(chosen.get("refresh_kept"))
+        self.assertEqual(chosen["generated_at"], "2026-12-29 15:00:00")
+
+    def test_listed_only_is_replaced_when_otc_recovers(self):
+        listed_only = self._board("2026-12-29", 1087, 0)
+        recovered = self._board("2026-12-29", 1961, 874, generated="2026-12-29 15:02:00")
+        chosen = tw_sectors.choose_snapshot(listed_only, recovered)
+        self.assertEqual(chosen["coverage"]["otc_received"], 874)
+        self.assertEqual(chosen["generated_at"], "2026-12-29 15:02:00")
+
+    def test_new_trading_day_replaces_previous_close(self):
+        previous = self._board("2026-12-29", 1961, 874)
+        newer = self._board("2026-12-30", 1087, 0, generated="2026-12-30 14:00:00")
+        chosen = tw_sectors.choose_snapshot(previous, newer)
+        self.assertEqual(chosen["quote_date"], "2026-12-30")
+
+    def test_official_close_replaces_same_day_intraday_when_not_weaker(self):
+        intraday = self._board("2026-12-29", 1900, 850, quote_time="13:20:00", source="mis")
+        close = self._board("2026-12-29", 1961, 874)
+        chosen = tw_sectors.choose_snapshot(intraday, close)
+        self.assertEqual(chosen["quote_time"], "收盤")
+        self.assertEqual(chosen["coverage"]["received"], 1961)
+
+    def test_refresh_does_not_blank_a_ready_board(self):
+        ready = self._board("2026-12-29", 1961, 874)
+        tw_sectors._BOARD["payload"] = ready
+        tw_sectors._BOARD["status"] = "ready"
+        tw_sectors.CACHE._items.clear()
+
+        def slow_build():
+            time.sleep(0.3)
+            return self._board("2026-12-29", 1087, 0, generated="2026-12-29 15:03:00")
+
+        with patch.object(tw_sectors, "build_tw_sectors", side_effect=slow_build):
+            payload = tw_sectors.get_tw_sectors()
+            self.assertEqual(payload["coverage"]["otc_received"], 874)
+            self.assertTrue(payload.get("refreshing"))
+            self.assertNotEqual(payload.get("status"), "loading")
+            time.sleep(0.5)
+        kept = tw_sectors._BOARD["payload"]
+        self.assertEqual(kept["coverage"]["otc_received"], 874)
+
+    def test_concurrent_requests_stay_single_flight_during_refresh(self):
+        ready = self._board("2026-12-29", 1961, 874)
+        tw_sectors._BOARD["payload"] = ready
+        tw_sectors._BOARD["status"] = "ready"
+        tw_sectors.CACHE._items.clear()
+        calls = {"n": 0}
+
+        def slow_build():
+            calls["n"] += 1
+            time.sleep(0.3)
+            return ready
+
+        with patch.object(tw_sectors, "build_tw_sectors", side_effect=slow_build):
+            tw_sectors.get_tw_sectors()
+            tw_sectors.get_tw_sectors()
+            tw_sectors.get_tw_sectors()
+            time.sleep(0.5)
+        self.assertEqual(calls["n"], 1)
+
     def test_date_mismatch_is_not_trustworthy(self):
         coverage = {
             "listed_date": "2026-12-29",

@@ -79,8 +79,12 @@ def parse_symbols(raw: str | None) -> list[str]:
         symbol = part.strip().upper()
         if not symbol or symbol in seen:
             continue
+        if not (TW_SYMBOL.match(symbol) or US_SYMBOL.match(symbol)):
+            raise ValueError("symbol format is not supported")
         seen.add(symbol)
         found.append(symbol)
+        if len(found) > 24:
+            raise ValueError("at most 24 symbols")
     return found
 
 
