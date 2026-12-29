@@ -809,6 +809,7 @@ function sectorInstText(sector, data) {
 }
 
 function renderHome() {
+  if (state.view !== "home") return;
   const data = state.data.tw;
   const market = $("#home-market");
   const strong = $("#home-strong");
@@ -914,6 +915,7 @@ function renderHome() {
 
 
 function renderTw() {
+  if (state.view !== "tw") return;
   const data = state.data.tw;
   if (!data) return;
   const session = data.status === "loading" && !data.quote_date
@@ -1181,6 +1183,7 @@ function usPick(stock, w) {
 }
 
 function renderUs() {
+  if (state.view !== "us") return;
   const data = state.data.us;
   if (!data) return;
   const w = state.usWindow;
@@ -1336,6 +1339,7 @@ function renderUsDetail(sector, w) {
 /* Taiwan institutional watchlist */
 
 function renderScreen() {
+  if (state.view !== "screen") return;
   const data = state.data.screen;
   if (!data) return;
   $("#headline").textContent = `${data.headline} 行情日 ${data.quote_date}。法人資料收盤後才公布，隔日開盤可能已經變動。`;
@@ -1410,6 +1414,7 @@ async function loadBrokerMonitor() {
       $("#status").textContent = `監控更新：${data.generated_at}`;
     }
   } catch (err) {
+    if (state.view !== "brokers") return;
     $("#status").textContent = state.data.brokersMonitor
       ? `更新失敗，仍顯示上次資料：${err.message}`
       : `監控失敗：${err.message}`;
@@ -1420,6 +1425,7 @@ async function loadBrokerMonitor() {
 }
 
 function renderBrokerMonitor(data) {
+  if (state.view !== "brokers") return;
   if (!data.pairs || !data.pairs.length) {
     $("#headline").textContent = "分點配對名單尚未建立，請先執行 discover_brokers.py 或點「即時掃描熱門中型股」。";
     $("#broker-stats").replaceChildren();
@@ -1470,9 +1476,12 @@ async function loadBrokerScan() {
     state.data.brokersScan = data;
     state.stale.brokersScan = false;
     saveSnapshot("brokersScan", data);
-    renderBrokerScan(data);
-    $("#status").textContent = `掃描完成：${data.generated_at}`;
+    if (state.view === "brokers") {
+      renderBrokerScan(data);
+      $("#status").textContent = `掃描完成：${data.generated_at}`;
+    }
   } catch (err) {
+    if (state.view !== "brokers") return;
     $("#status").textContent = state.data.brokersScan
       ? `更新失敗，仍顯示上次資料：${err.message}`
       : `掃描失敗：${err.message}`;
@@ -1483,6 +1492,7 @@ async function loadBrokerScan() {
 }
 
 function renderBrokerScan(data) {
+  if (state.view !== "brokers") return;
   $("#headline").textContent = `已掃描 ${data.scanned} 檔中型熱門股，列出近 5 日仍有買進的分點。`;
   $("#broker-stats").replaceChildren(
     stat("掃描檔數", `${data.scanned} 檔`),
@@ -1510,9 +1520,12 @@ async function loadBrokerSingle(code) {
     state.data.brokersSingle = data;
     state.stale.brokersSingle = false;
     saveSnapshot("brokersSingle", data);
-    renderBrokerSingle(data);
-    $("#status").textContent = `查詢完成：${data.generated_at}`;
+    if (state.view === "brokers") {
+      renderBrokerSingle(data);
+      $("#status").textContent = `查詢完成：${data.generated_at}`;
+    }
   } catch (err) {
+    if (state.view !== "brokers") return;
     $("#status").textContent = state.data.brokersSingle && state.data.brokersSingle.code === clean
       ? `更新失敗，仍顯示上次資料：${err.message}`
       : `查詢失敗：${err.message}`;
@@ -1522,6 +1535,7 @@ async function loadBrokerSingle(code) {
 }
 
 function renderBrokerSingle(data) {
+  if (state.view !== "brokers") return;
   $("#headline").textContent = `${data.code} ${data.name} 的分點買進紀錄。`;
   $("#broker-stats").replaceChildren(
     stat("股票", `${data.code} ${data.name}`),
@@ -1571,6 +1585,7 @@ function findWatchedStock(code) {
 }
 
 function renderWatch() {
+  if (state.view !== "watch") return;
   const list = getWatchlist();
   $("#headline").textContent = `自選股共 ${list.length} 檔，存在這台裝置的瀏覽器裡。`;
   const box = $("#watch-list");
@@ -1817,8 +1832,9 @@ $("#tw-day-slider").addEventListener("input", () => {
   state.twDays = Number($("#tw-day-slider").value) || 1;
   renderTw();
 });
-for (const chip of document.querySelectorAll(".subtabs .chip")) {
+for (const chip of document.querySelectorAll("#view-screen .subtabs .chip")) {
   chip.addEventListener("click", () => {
+    if (state.view !== "screen") return;
     state.screenList = chip.dataset.list;
     renderScreen();
   });

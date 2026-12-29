@@ -88,16 +88,21 @@
     box.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
+  function holdSelected() {
+    const view = document.querySelector("#view-hold");
+    return Boolean(view && !view.hidden);
+  }
+
   async function openDetail(ticker) {
-    $("#status").textContent = `讀取 ${ticker} 的檢查。`;
+    if (holdSelected()) $("#status").textContent = `讀取 ${ticker} 的檢查。`;
     try {
       const response = await fetch(`/api/hold/lookup?ticker=${encodeURIComponent(ticker)}`, { cache: "no-store" });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || "讀取失敗");
       renderDetail(payload);
-      $("#status").textContent = `${ticker} 的檢查已列出。`;
+      if (holdSelected()) $("#status").textContent = `${ticker} 的檢查已列出。`;
     } catch (error) {
-      $("#status").textContent = `讀取失敗：${error.message}`;
+      if (holdSelected()) $("#status").textContent = `讀取失敗：${error.message}`;
     }
   }
 
@@ -108,17 +113,18 @@
       return;
     }
     state.loading = true;
-    $("#status").textContent = "中長期選股讀取中。";
+    if (holdSelected()) $("#status").textContent = "中長期選股讀取中。";
     try {
       const response = await fetch("/api/hold", { cache: "no-store" });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || "讀取失敗");
       state.data = payload;
       render();
+      if (!holdSelected()) return;
       $("#headline").textContent = "中長期選股";
       $("#status").textContent = payload.generated_at ? `更新時間 ${payload.generated_at}` : (payload.error || "");
     } catch (error) {
-      $("#status").textContent = `讀取失敗：${error.message}`;
+      if (holdSelected()) $("#status").textContent = `讀取失敗：${error.message}`;
     } finally {
       state.loading = false;
     }

@@ -232,37 +232,58 @@ def _dilution(metrics, period, check_id, key, limit, label):
     )
 
 
+def _funds(metrics):
+    if metrics.get("liquid_needs_check"):
+        return None
+    if metrics.get("liquid_funds") is not None:
+        return metrics.get("liquid_funds")
+    return metrics.get("cash")
+
+
 def _debt_cash(metrics, period):
-    cash = metrics.get("cash")
+    funds = _funds(metrics)
     debt = metrics.get("debt")
     ocf = metrics.get("ocf_ttm")
-    if cash is None or debt is None:
-        return _missing("debt_cash", period, "沒有現金或附息負債。")
-    if cash >= debt:
-        return _check("debt_cash", "pass", cash - debt, period, f"現金 {cash/1e8:.1f} 億美元，附息負債 {debt/1e8:.1f} 億美元，現金足以覆蓋。")
+    if metrics.get("liquid_needs_check"):
+        return _missing("debt_cash", period, "投資部位對不到現金同一天，需要再核對。")
+    if funds is None or debt is None:
+        return _missing("debt_cash", period, "沒有流動資金或附息負債。")
+    if funds >= debt:
+        return _check("debt_cash", "pass", funds - debt, period, f"流動資金 {funds/1e8:.1f} 億美元，附息負債 {debt/1e8:.1f} 億美元，流動資金足以覆蓋。")
     if ocf is None:
-        return _missing("debt_cash", period, "現金少於附息負債，又沒有營業現金流可算淨負債倍數。")
+        return _missing("debt_cash", period, "流動資金少於附息負債，又沒有營業現金流可算淨負債倍數。")
     if ocf <= 0:
-        return _check("debt_cash", "fail", debt - cash, period, f"淨負債 {((debt-cash)/1e8):.1f} 億美元，而且營業現金流不是正的。")
-    ratio = (debt - cash) / ocf
+        return _check("debt_cash", "fail", debt - funds, period, f"淨負債 {((debt-funds)/1e8):.1f} 億美元，而且營業現金流不是正的。")
+    ratio = (debt - funds) / ocf
     ok = ratio <= NET_DEBT_OCF_MAX
     return _check("debt_cash", "pass" if ok else "fail", ratio, period, f"淨負債約為營業現金流的 {ratio:.1f} 倍。")
 
 
 def _runway(metrics, period):
     fcf = metrics.get("fcf_ttm")
-    cash = metrics.get("cash")
+    ocf = metrics.get("ocf_ttm")
+    funds = _funds(metrics)
+    cash_date = metrics.get("cash_date") or period
     if fcf is None:
-        return _missing("runway", period, "沒有自由現金流，算不出跑道。")
+        return _missing("runway", cash_date, "沒有自由現金流，算不出跑道。")
     if fcf >= 0:
-        return _check("runway", "pass", None, period, "自由現金流不是負的，沒有在靠現金燒錢。")
-    if cash is None:
-        return _missing("runway", period, "自由現金流為負，但沒有現金餘額。")
-    years = cash / abs(fcf) if fcf else None
+        return _check("runway", "pass", None, cash_date, "自由現金流不是負的，沒有在靠現金燒錢。")
+    if ocf is not None and ocf > 0:
+        return _check("runway", "pass", None, cash_date, "營業現金流為正，但資本支出很大，所以自由現金流是負的。這不代表公司快沒錢。")
+    if metrics.get("liquid_needs_check"):
+        return _missing("runway", cash_date, "投資部位對不到現金同一天，跑道需要再核對。")
+    if funds is None:
+        return _missing("runway", cash_date, "自由現金流為負，但沒有流動資金餘額。")
+    years = funds / abs(fcf) if fcf else None
     if years is None:
-        return _missing("runway", period, "燒錢速度無法計算。")
+        return _missing("runway", cash_date, "燒錢速度無法計算。")
     ok = years >= RUNWAY_YEARS_MIN
-    return _check("runway", "pass" if ok else "fail", years, period, f"以目前現金與燒錢速度，大約還能撐 {years:.1f} 年。")
+    cash = metrics.get("cash")
+    detail = f"流動資金 {funds/1e8:.1f} 億美元"
+    if cash is not None:
+        detail += f"（其中現金 {cash/1e8:.1f} 億美元）"
+    detail += f"，以目前燒錢速度大約還能撐 {years:.1f} 年。"
+    return _check("runway", "pass" if ok else "fail", years, cash_date, detail)
 
 
 def _valuation(metrics, period):
@@ -308,10 +329,12 @@ def _risk_reasons(metrics: dict) -> list[str]:
         reasons.append(f"一年拆股還原股數增加 {d1*100:.0f}%，稀釋偏重")
     if not profitable and d3 is not None and d3 > DILUTION_3Y_FLAG:
         reasons.append(f"三年拆股還原股數增加 {d3*100:.0f}%，稀釋偏重")
-    if fcf is not None and fcf < 0 and cash is not None and abs(fcf) > 0:
-        years = cash / abs(fcf)
+    ocf = metrics.get("ocf_ttm")
+    funds = metrics.get("liquid_funds") if metrics.get("liquid_funds") is not None else cash
+    if fcf is not None and fcf < 0 and funds is not None and abs(fcf) > 0 and not (ocf is not None and ocf > 0) and not metrics.get("liquid_needs_check"):
+        years = funds / abs(fcf)
         if years < RUNWAY_YEARS_FLAG:
-            reasons.append(f"自由現金流為負，現金大約只夠 {years:.1f} 年")
+            reasons.append(f"自由現金流為負，流動資金大約只夠 {years:.1f} 年")
     return reasons
 
 

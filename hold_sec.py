@@ -47,6 +47,25 @@ CASH_CONCEPTS = (
     ("ifrs-full", "CashAndCashEquivalents"),
     ("ifrs-full", "Cash"),
 )
+SHORT_INVESTMENT_TAGS = (
+    "ShortTermInvestments",
+    "MarketableSecuritiesCurrent",
+    "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+    "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent",
+    "AvailableForSaleSecuritiesCurrent",
+)
+LONG_INVESTMENT_TAGS = (
+    "MarketableSecuritiesNoncurrent",
+    "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent",
+    "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent",
+    "LongTermInvestments",
+)
+TOTAL_INVESTMENT_TAGS = (
+    "MarketableSecurities",
+    "AvailableForSaleSecuritiesDebtSecurities",
+    "DebtSecuritiesAvailableForSaleExcludingAccruedInterest",
+)
+INVESTMENT_TAGS = SHORT_INVESTMENT_TAGS + LONG_INVESTMENT_TAGS + TOTAL_INVESTMENT_TAGS
 DEBT_CONCEPTS = (
     ("us-gaap", "LongTermDebt"),
     ("us-gaap", "LongTermDebtNoncurrent"),
@@ -388,6 +407,47 @@ def revenue_series_inconsistent(rows: list[dict]) -> bool:
     return False
 
 
+def _investment_value(facts: dict, tag: str, asof: str, end: str):
+    rows, unit = concept_rows(facts, (("us-gaap", tag),), asof)
+    if unit and unit != "USD":
+        return None
+    matched = [row for row in rows if row.get("end") == end and not row.get("start") and row.get("val") is not None]
+    if not matched:
+        return None
+    matched.sort(key=lambda row: row.get("filed") or "")
+    return float(matched[-1]["val"])
+
+
+def _had_earlier_investments(facts: dict, asof: str, end: str) -> bool:
+    for tag in INVESTMENT_TAGS:
+        rows, _unit = concept_rows(facts, (("us-gaap", tag),), asof)
+        if any(row.get("end") and row["end"] < end and not row.get("start") for row in rows):
+            return True
+    return False
+
+
+def liquid_funds(facts: dict, asof: str, cash: float | None, cash_end: str | None) -> dict:
+    """Cash plus marketable securities on the same balance-sheet date. Strategic stakes are excluded."""
+    if cash is None or not cash_end:
+        return {"value": cash, "needs_check": False, "short": None, "long": None}
+    short = next((value for tag in SHORT_INVESTMENT_TAGS if (value := _investment_value(facts, tag, asof, cash_end)) is not None), None)
+    long = next((value for tag in LONG_INVESTMENT_TAGS if (value := _investment_value(facts, tag, asof, cash_end)) is not None), None)
+    total = next((value for tag in TOTAL_INVESTMENT_TAGS if (value := _investment_value(facts, tag, asof, cash_end)) is not None), None)
+    if short is None and long is None and total is None:
+        if _had_earlier_investments(facts, asof, cash_end):
+            return {"value": None, "needs_check": True, "short": None, "long": None}
+        return {"value": cash, "needs_check": False, "short": 0.0, "long": 0.0}
+    if short is None and long is None:
+        investments = total
+    elif short is None and total is not None and long is not None and total >= long:
+        investments = total
+    elif long is None and total is not None and short is not None and total >= short:
+        investments = total
+    else:
+        investments = (short or 0.0) + (long or 0.0)
+    return {"value": cash + investments, "needs_check": False, "short": short, "long": long, "investments": investments}
+
+
 def share_points(facts: dict, asof: str) -> list[dict]:
     """Latest restated outstanding shares, falling back to basic weighted shares."""
     outstanding = []
@@ -496,6 +556,7 @@ def build_metrics(ticker: str, cik: int, name: str, asof: str, prices: dict | No
     cash = None
     if cash_point:
         cash = convert_to_usd(float(cash_point["val"]), cash_unit, cash_point["end"])
+    funds = liquid_funds(facts, asof, cash, None if not cash_point else cash_point.get("end"))
     debt, debt_period = latest_debt(facts, asof)
 
     splits = (prices or {}).get("splits") or []
@@ -544,6 +605,11 @@ def build_metrics(ticker: str, cik: int, name: str, asof: str, prices: dict | No
         "ocf_ttm": None if not ocf else ocf["value"],
         "fcf_ttm": fcf,
         "cash": cash,
+        "liquid_funds": funds.get("value"),
+        "liquid_needs_check": funds.get("needs_check"),
+        "short_investments": funds.get("short"),
+        "long_investments": funds.get("long"),
+        "cash_date": None if not cash_point else cash_point.get("end"),
         "debt": debt,
         "debt_period": debt_period,
         "shares": now_shares,
