@@ -24,7 +24,15 @@ from data_api import (
     query_has_token,
     token_matches,
 )
-from tw_brokers import get_broker_report, get_broker_scan, get_special_monitor, get_stock_chart
+from tw_brokers import (
+    get_broker_report,
+    get_broker_scan,
+    get_special_monitor,
+    get_stock_chart,
+    public_broker_monitor,
+    public_broker_report,
+    public_broker_scan,
+)
 from tw_screen import get_report
 from tw_sectors import get_tw_sectors
 from us_sectors import get_us_sectors
@@ -312,13 +320,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/tw/brokers/monitor":
             try:
-                self.send_json(200, get_special_monitor())
+                self.send_json(200, public_broker_monitor(get_special_monitor()))
             except Exception as exc:
                 self.send_json(502, {"error": str(exc)})
             return
         if path == "/api/tw/brokers/scan":
             try:
-                self.send_json(200, get_broker_scan())
+                self.send_json(200, public_broker_scan(get_broker_scan()))
             except Exception as exc:
                 self.send_json(502, {"error": str(exc)})
             return
@@ -326,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(parsed.query)
             code = (query.get("code") or ["2330"])[0]
             try:
-                self.send_json(200, get_broker_report(code))
+                self.send_json(200, public_broker_report(get_broker_report(code)))
             except ValueError as exc:
                 self.send_json(400, {"error": str(exc)})
             except Exception as exc:

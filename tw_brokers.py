@@ -445,6 +445,7 @@ def build_broker_report(code: str, broker_limit: int = 12, top_days: int = 30) -
             continue
         ev = _eval_broker(b, h, bars, idx_by_date, bench_bars, bench_idx)
         ev.update(_eval_dormant(b, h, bars, idx_by_date, bench_bars, bench_idx))
+        ev["last_big_date"], ev["last_big_net"] = latest_large_buy(h, ev.get("big_thresh3") or 1)
         results.append(ev)
     results.sort(
         key=lambda r: (
@@ -463,6 +464,92 @@ def build_broker_report(code: str, broker_limit: int = 12, top_days: int = 30) -
         "last_close": round(bars[-1]["close"], 2),
         "last_date": bars[-1]["date"],
         "brokers": results,
+    }
+
+
+WIN_METRIC_KEYS = (
+    "buy_win5", "buy_win20", "buy_avg5", "buy_avg20", "buy_exwin5", "buy_exavg5",
+    "buy_exwin20", "buy_exavg20", "big_exwin20", "big_exwavg20", "big_exwin3", "big_exwavg3",
+    "fast3", "weak_big_exwin3", "weak_big_exwavg3", "cont_rate", "cont_given3", "cont_exwavg20",
+    "buy_exwin3", "buy_exavg3", "sell_win5", "sell_exwin5", "yearly20", "sample_wins",
+    "sample_text", "specificity", "other_avg", "gain_since", "recent_wins",
+)
+
+
+def latest_large_buy(rows: list[dict], thresh: int) -> tuple[str, int | None]:
+    """Latest fetched row whose net buy meets the large-buy threshold."""
+    hits = [row for row in rows if (row.get("net") or 0) >= thresh and row.get("date")]
+    if not hits:
+        return "", None
+    latest = max(hits, key=lambda row: str(row.get("date")))
+    return str(latest.get("date")), int(latest.get("net"))
+
+
+def _event_date(row: dict) -> str:
+    return str(row.get("last_big_date") or "")
+
+
+def _observation_count(row: dict) -> int:
+    return int(row.get("observations") or row.get("sample_n") or row.get("big_n3") or row.get("buy_n20") or 0)
+
+
+def public_observation_row(row: dict, kind: str) -> dict:
+    """API row for the observation tab. Win-rate metrics stay out of the response."""
+    if kind == "single":
+        return {
+            "name": row.get("name"),
+            "broker": row.get("name"),
+            "last_big_date": row.get("last_big_date") or "",
+            "day_net": row.get("last_big_net"),
+            "recent_5d": row.get("recent_5d"),
+            "observations": _observation_count(row),
+            "b": row.get("b") or "",
+            "bhid": row.get("bhid") or "",
+        }
+    return {
+        "code": row.get("code"),
+        "name": row.get("name"),
+        "sector": row.get("sector"),
+        "broker": row.get("broker"),
+        "last_big_date": row.get("last_big_date") or "",
+        "day_net": row.get("last_big_net"),
+        "recent_5d": row.get("recent_5d"),
+        "observations": _observation_count(row),
+        "b": row.get("b") or "",
+        "bhid": row.get("bhid") or "",
+        "signal_date": row.get("signal_date") or "",
+    }
+
+
+def sort_observations(rows: list[dict]) -> list[dict]:
+    return sorted(rows, key=lambda row: (_event_date(row), _observation_count(row)), reverse=True)
+
+
+def public_broker_report(payload: dict) -> dict:
+    rows = [public_observation_row(row, "single") for row in payload.get("brokers") or []]
+    rows.sort(key=lambda row: (row.get("last_big_date") or "", row.get("observations") or 0), reverse=True)
+    return {
+        "code": payload.get("code"),
+        "name": payload.get("name"),
+        "generated_at": payload.get("generated_at"),
+        "last_date": payload.get("last_date"),
+        "brokers": rows,
+    }
+
+
+def public_broker_scan(payload: dict) -> dict:
+    rows = sort_observations([public_observation_row(row, "scan") for row in payload.get("picks") or []])
+    return {"generated_at": payload.get("generated_at"), "scanned": payload.get("scanned"), "picks": rows}
+
+
+def public_broker_monitor(payload: dict) -> dict:
+    rows = sort_observations([public_observation_row(row, "monitor") for row in payload.get("pairs") or []])
+    return {
+        "generated_at": payload.get("generated_at"),
+        "list_updated_at": payload.get("list_updated_at"),
+        "scanned_stocks": payload.get("scanned_stocks"),
+        "total_pairs": payload.get("total_pairs"),
+        "pairs": rows,
     }
 
 
@@ -554,6 +641,7 @@ def build_broker_scan(limit: int = 12) -> dict:
                     "broker": b["name"],
                     "b": b.get("b", ""),
                     "bhid": b.get("bhid", ""),
+                    "last_big_date": b.get("last_big_date") or "",
                     "recent_5d": b["recent_5d"],
                     "recent_20d": b["recent_20d"],
                     "buy_n20": b["buy_n20"],
@@ -607,8 +695,64 @@ def build_broker_scan(limit: int = 12) -> dict:
     }
 
 
+def build_broker_observation_scan(limit: int = 12) -> dict:
+    """Recent large buys for the observation tab. Not filtered by win rate."""
+    from tw_sectors import get_tw_sectors
+
+    tw = get_tw_sectors()
+    pool_stocks = []
+    seen = set()
+    for sector in tw["sectors"]:
+        for stock in sector["stocks"]:
+            if stock["code"] not in seen:
+                seen.add(stock["code"])
+                pool_stocks.append({
+                    "code": stock["code"],
+                    "name": stock["name"],
+                    "sector": sector["name"],
+                    "value": stock["value"],
+                })
+    band_high = sorted(
+        (stock for stock in pool_stocks if 800_000_000 < stock["value"] <= 2_000_000_000),
+        key=lambda item: item["value"],
+        reverse=True,
+    )[: limit // 2]
+    band_low = sorted(
+        (stock for stock in pool_stocks if 100_000_000 <= stock["value"] <= 800_000_000),
+        key=lambda item: item["value"],
+        reverse=True,
+    )[: limit - len(band_high)]
+    targets = band_high + band_low
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        reports = list(pool.map(_fetch_one_report, targets))
+    picks = []
+    for stock, report in reports:
+        if not report:
+            continue
+        for broker in report["brokers"]:
+            if (broker.get("recent_5d") or 0) <= 0:
+                continue
+            picks.append({
+                "code": stock["code"],
+                "name": stock["name"],
+                "sector": stock["sector"],
+                "broker": broker["name"],
+                "b": broker.get("b", ""),
+                "bhid": broker.get("bhid", ""),
+                "last_big_date": broker.get("last_big_date") or "",
+                "last_big_net": broker.get("last_big_net"),
+                "recent_5d": broker.get("recent_5d"),
+                "big_n3": broker.get("big_n3"),
+            })
+    return {
+        "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "scanned": len(targets),
+        "picks": picks,
+    }
+
+
 def get_broker_scan() -> dict:
-    return CACHE.get("tw:brokers:scan:v5y5", 900, lambda: build_broker_scan(limit=12))
+    return CACHE.get("tw:brokers:scan:observe", 900, lambda: build_broker_observation_scan(limit=12))
 
 
 SPECIAL_FILE = Path(__file__).resolve().parent / "special_brokers.json"
@@ -759,6 +903,7 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str, bars_cache: dict, 
     recent_3d = sum(r["net"] for r in rows[:3])
     recent_5d = sum(r["net"] for r in rows[:5])
     thresh = pair.get("big_thresh3") or 1
+    last_big_date, last_big_net = latest_large_buy(rows, thresh)
     buy_pos = [i for i, r in enumerate(rows) if r["net"] > 0]
     quiet_gap = None
     if buy_pos:
@@ -805,6 +950,8 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str, bars_cache: dict, 
         "sample_too_small": int(sample_n) < SAMPLE_MIN,
         "pair_status": pair_sample_status(sample_n),
         "last_date": recent_1d_date,
+        "last_big_date": last_big_date,
+        "last_big_net": last_big_net,
         "recent_1d": recent_1d,
         "recent_3d": recent_3d,
         "recent_5d": recent_5d,
