@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from pathlib import Path
 
 from common import CACHE, NETWORK_ERRORS, TW_TZ
 from tw_data import (
     EXCLUDED_INDUSTRIES,
+    get_companies,
     load_baseline,
     load_close_quotes,
     load_companies,
@@ -18,10 +23,28 @@ from tw_data import (
     load_index_quote,
     load_index_range,
     load_live_quotes,
+    load_official_close,
+    start_official_otc_fetch,
     load_otc_closes,
     load_themes,
     load_twii_closes,
+    missing_large_names,
+    coverage_report,
 )
+
+SECTOR_LAST = Path(__file__).resolve().parent / ".cache" / "tw_sectors_last.json"
+_REFRESH_LOCK = threading.Lock()
+_REFRESHING = False
+_BOARD_LOCK = threading.Lock()
+_BOARD = {
+    "status": "idle",
+    "stage": "",
+    "progress": {},
+    "payload": None,
+    "error": "",
+    "started_at": "",
+    "updated_at": "",
+}
 
 LIVE_TTL = 45
 SESSION_OPEN_MINUTE = 9 * 60
@@ -283,6 +306,15 @@ def summarize_group(
     }
     picks = [s for s in stocks if is_pick(s)]
     picks.sort(key=lambda s: ((s["rvol"] or 1.0) * s["value"]), reverse=True)
+    for stock in picks:
+        risks = []
+        if stock["change_pct"] >= 7:
+            risks.append("漲幅已高，接近候選上限 8.5%")
+        if stock.get("inst_value") is None:
+            risks.append("法人資料收盤後才公布，隔日開盤可能已經變動")
+        elif stock["inst_value"] < 0:
+            risks.append("三大法人目前是賣超")
+        stock["risks"] = risks
     deltas, returns, path = window_metrics(stocks, windows or [])
     sector = {
         "name": name,
@@ -396,24 +428,196 @@ def _futures_or_note(notes: list[str]) -> dict | None:
         return None
 
 
-def build_tw_sectors() -> dict:
-    companies, notes = CACHE.get("tw:companies", 6 * 3600, load_companies)
-    notes = list(notes)
+def _call_with_timeout(fn, seconds: float, fallback):
+    pool = ThreadPoolExecutor(max_workers=1)
     try:
-        quotes, quote_date, quote_time, quote_notes = load_live_quotes(companies)
-    except RuntimeError:
-        quotes, quote_date, quote_time, quote_notes = load_close_quotes()
+        return pool.submit(fn).result(timeout=seconds)
+    except Exception:
+        return fallback
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _after_close_now() -> bool:
+    now = datetime.now(TW_TZ)
+    minutes = now.hour * 60 + now.minute
+    return now.weekday() >= 5 or minutes >= 13 * 60 + 30
+
+
+def _publish_progress(stage: str, **extra) -> None:
+    with _BOARD_LOCK:
+        _BOARD["stage"] = stage
+        _BOARD["progress"].update(extra)
+        _BOARD["updated_at"] = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def build_tw_sectors() -> dict:
+    companies, notes = get_companies()
+    notes = list(notes)
+    _publish_progress("companies", companies=len(companies))
+    today = datetime.now(TW_TZ).date()
+    quotes = {}
+    quote_date = ""
+    quote_time = ""
+    quote_notes = []
+    coverage = {}
+    if _after_close_now():
+        _publish_progress("official_close")
+        try:
+            def _listed_ready(listed_quotes, listed_date, listed_notes):
+                with _BOARD_LOCK:
+                    current = _BOARD.get("payload")
+                    if current and current.get("quote_date") and current.get("status") == "ready":
+                        return
+                cov = coverage_report(companies, listed_quotes, 0, 0)
+                cov["source"] = "official_close"
+                cov["listed_date"] = listed_date
+                cov["otc_date"] = ""
+                with _BOARD_LOCK:
+                    _BOARD["payload"] = {
+                        "market": "tw",
+                        "status": "loading",
+                        "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                        "quote_date": listed_date,
+                        "quote_time": "收盤",
+                        "live": False,
+                        "rankings_valid": False,
+                        "rankings_provisional": False,
+                        "coverage": cov,
+                        "notes": notes + listed_notes + ["目前先顯示上市官方收盤，上櫃還在讀取。"],
+                        "sectors": [],
+                        "themes": [],
+                        "history_days": 0,
+                        "history_dates": [],
+                        "total_value": None,
+                        "up": None,
+                        "down": None,
+                        "progress": {
+                            "listed_received": cov.get("listed_received") or 0,
+                            "listed_expected": cov.get("listed_requested") or 0,
+                            "otc_received": 0,
+                            "otc_expected": cov.get("otc_requested") or 0,
+                        },
+                    }
+            def _otc_ready(otc_quotes, otc_date, otc_notes):
+                with _BOARD_LOCK:
+                    current = _BOARD.get("payload")
+                    if current and current.get("status") == "ready" and current.get("sectors"):
+                        return
+                cov = coverage_report(companies, otc_quotes, 0, 0)
+                cov["source"] = "official_close+mis_otc"
+                cov["otc_source"] = "mis_fallback"
+                with _BOARD_LOCK:
+                    _BOARD["payload"] = {
+                        "market": "tw",
+                        "status": "loading",
+                        "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                        "quote_date": otc_date,
+                        "quote_time": "收盤",
+                        "live": False,
+                        "rankings_valid": bool(cov.get("trustworthy")),
+                        "coverage": cov,
+                        "notes": notes + otc_notes + ["上市收盤與上櫃 MIS 行情已到，族群排行還在計算。"],
+                        "sectors": [],
+                        "themes": [],
+                        "total_value": None,
+                        "up": None,
+                        "down": None,
+                    }
+            quotes, quote_date, quote_time, quote_notes, coverage = load_official_close(
+                today, companies, on_listed=_listed_ready, on_otc=_otc_ready, on_official=_official_otc_arrived
+            )
+        except RuntimeError as exc:
+            notes.append(f"收盤後官方全市場資料還沒齊（{exc}）。")
+    if not quotes:
+        try:
+            quotes, quote_date, quote_time, quote_notes, coverage = CACHE.get(
+                "tw:live-quotes",
+                LIVE_TTL,
+                lambda: load_live_quotes(companies),
+            )
+            if _after_close_now():
+                notes.append("今日官方收盤尚未完整公布，目前顯示盤中最後行情，不是官方收盤統計。")
+        except RuntimeError:
+            quotes, quote_date, quote_time, quote_notes, coverage = load_close_quotes(companies)
+            notes.append("即時與今日官方收盤都讀不到，目前顯示前一交易日收盤。")
     notes += quote_notes
+    with _BOARD_LOCK:
+        current_ready = _BOARD.get("payload")
+        keep_ready = bool(current_ready and current_ready.get("status") == "ready" and current_ready.get("quote_date"))
+    if not keep_ready:
+      with _BOARD_LOCK:
+        _BOARD["payload"] = {
+            "market": "tw",
+            "status": "loading",
+            "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "quote_date": quote_date,
+            "quote_time": quote_time,
+            "live": False,
+            "rankings_valid": False,
+            "rankings_provisional": False,
+            "coverage": coverage,
+            "notes": notes + ["行情已讀到，族群比較還在計算。"],
+            "sectors": [],
+            "themes": [],
+            "history_days": 0,
+            "history_dates": [],
+            "total_value": None,
+            "up": None,
+            "down": None,
+            "progress": {
+                "listed_received": coverage.get("listed_received") or 0,
+                "listed_expected": coverage.get("listed_requested") or 0,
+                "otc_received": coverage.get("otc_received") or 0,
+                "otc_expected": coverage.get("otc_requested") or 0,
+            },
+        }
+    listed_got = coverage.get("listed_received") or 0
+    otc_got = coverage.get("otc_received") or 0
+    _publish_progress(
+        "quotes",
+        listed_received=listed_got,
+        listed_expected=coverage.get("listed_requested") or 0,
+        otc_received=otc_got,
+        otc_expected=coverage.get("otc_requested") or 0,
+        received=coverage.get("received") or 0,
+        expected=coverage.get("requested") or 0,
+    )
+    rankings_valid = bool(coverage.get("trustworthy"))
+    rankings_provisional = bool(coverage.get("provisional"))
     baseline, base_date, base_notes = CACHE.get(f"tw:baseline:{quote_date}", 3600, lambda: load_baseline(quote_date))
     notes += base_notes
     progress, live = session_state(quote_date, quote_time)
 
     institutions: dict[str, dict] = {}
-    if not live:
-        institutions, inst_notes = CACHE.get(f"tw:inst:{quote_date}", 600, lambda: load_institutions(quote_date))
-        notes += inst_notes
-    streak_ref = quote_date if institutions else (base_date or quote_date)
-    streaks = CACHE.get(f"tw:streaks:{streak_ref}", 6 * 3600, lambda: load_inst_streaks(streak_ref))
+    streak_ref = base_date or quote_date
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        inst_f = None if live else pool.submit(lambda: CACHE.get(f"tw:inst:{quote_date}", 600, lambda: load_institutions(quote_date)))
+        streak_f = pool.submit(lambda: CACHE.get(f"tw:streaks:{streak_ref}", 6 * 3600, lambda: load_inst_streaks(streak_ref)))
+        hist_f = pool.submit(lambda: CACHE.get(f"tw:history:{quote_date}", 6 * 3600, lambda: load_history(quote_date, 10)))
+        theme_f = pool.submit(lambda: CACHE.get("tw:themes", 6 * 3600, load_themes))
+        if inst_f:
+            try:
+                institutions, inst_notes = inst_f.result()
+                notes += inst_notes
+            except NETWORK_ERRORS as exc:
+                notes.append(f"法人資料暫時讀不到（{exc}）")
+        try:
+            streaks = streak_f.result()
+        except NETWORK_ERRORS:
+            streaks = {}
+        try:
+            history = hist_f.result()
+        except NETWORK_ERRORS as exc:
+            history = []
+            notes.append(f"近 10 日成交讀不到（{exc}）")
+        try:
+            theme_book = theme_f.result()
+        except NETWORK_ERRORS as exc:
+            theme_book = {}
+            notes.append(f"主題分類暫時讀不到，先看官方產業（{exc}）")
+    if institutions:
+        streak_ref = quote_date
 
     stocks_by_code: dict[str, dict] = {}
     groups: dict[str, list[dict]] = {}
@@ -446,11 +650,6 @@ def build_tw_sectors() -> dict:
     has_baseline = comparable_today > 0 and comparable_prev > 0
 
     windows = []
-    try:
-        history = CACHE.get(f"tw:history:{quote_date}", 6 * 3600, lambda: load_history(quote_date, 10))
-    except NETWORK_ERRORS as exc:
-        history = []
-        notes.append(f"近 10 日成交讀不到（{exc}）")
     for session in history:
         values = session.get("values") or {}
         closes = session.get("closes") or {}
@@ -465,6 +664,8 @@ def build_tw_sectors() -> dict:
         })
     if windows and not has_baseline:
         base_date = windows[0]["date"]
+    if windows:
+        notes.append("近況歷史含倉庫內已保存的公開收盤資料，種子最新日期 2026-12-28。")
     if len(windows) < 10:
         notes.append(f"近況只取得 {len(windows)} 個交易日，拉桿最長看到第 {len(windows) or 1} 日。")
     else:
@@ -473,7 +674,6 @@ def build_tw_sectors() -> dict:
     theme_groups: dict[str, list[dict]] = {}
     theme_as_of = ""
     try:
-        theme_book = CACHE.get("tw:themes", 6 * 3600, load_themes)
         theme_as_of = theme_book.get("as_of") or ""
         for theme in theme_book.get("themes") or []:
             members = []
@@ -493,6 +693,28 @@ def build_tw_sectors() -> dict:
         notes.append(f"主題分類暫時讀不到，先看官方產業（{exc}）")
     themes = build_groups(theme_groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
     sectors = build_groups(groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
+    with _BOARD_LOCK:
+        current = _BOARD.get("payload")
+        if not (current and current.get("status") == "ready" and current.get("sectors") and _coverage_received(current) > (coverage.get("received") or 0)):
+            _BOARD["payload"] = {
+                "market": "tw",
+                "status": "ready",
+                "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                "quote_date": quote_date,
+                "quote_time": quote_time,
+                "live": False,
+                "rankings_valid": rankings_valid,
+                "rankings_provisional": rankings_provisional,
+                "coverage": coverage,
+                "data_source": coverage.get("source") or ("official_close" if quote_time == "收盤" else "mis"),
+                "total_value": total_value,
+                "notes": notes + ["族群排行已可看，大盤與期貨資料還在補。"],
+                "sectors": sectors,
+                "themes": themes,
+                "history_days": len(windows),
+                "history_dates": [window["date"] for window in windows],
+            }
+            _BOARD["status"] = "ready"
 
     all_stocks = list(stocks_by_code.values())
     up_count = sum(1 for s in all_stocks if s["change_pct"] > 0)
@@ -513,10 +735,16 @@ def build_tw_sectors() -> dict:
         "total_value": total_value,
         "up": up_count,
         "down": down_count,
+        "coverage": coverage,
+        "rankings_valid": rankings_valid,
+        "rankings_provisional": rankings_provisional,
+        "missing_large": missing_large_names(quotes, baseline, companies),
+        "status": "ready",
+        "data_source": coverage.get("source") or ("official_close" if quote_time == "收盤" else "mis"),
         "temperature": market_temperature(up_count, down_count, avg_pressure, inflow_n, outflow_n),
-        "futures": _futures_or_note(notes),
-        "session_view": build_session_view(quotes, notes),
-        "position": _position_or_note(notes, _live_index()),
+        "futures": _call_with_timeout(lambda: _futures_or_note(notes), 8, None),
+        "session_view": _call_with_timeout(lambda: build_session_view(quotes, notes), 8, None),
+        "position": _call_with_timeout(lambda: _position_or_note(notes, _live_index()), 8, None),
         "notes": notes,
         "sectors": sectors,
         "themes": themes,
@@ -526,5 +754,232 @@ def build_tw_sectors() -> dict:
     }
 
 
+def _read_sector_snapshot() -> dict | None:
+    if not SECTOR_LAST.exists():
+        return None
+    try:
+        payload = json.loads(SECTOR_LAST.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if payload.get("generated_at") and payload.get("coverage"):
+        return payload
+    return None
+
+
+def _coverage_received(payload: dict | None) -> int:
+    if not payload:
+        return 0
+    return int((payload.get("coverage") or {}).get("received") or 0)
+
+
+def choose_snapshot(current: dict | None, incoming: dict | None) -> dict | None:
+    """Keep the more complete same-session board. Newer sessions may replace it."""
+    if not incoming:
+        return current
+    if not current or not current.get("quote_date"):
+        return incoming
+    if not incoming.get("quote_date"):
+        return current
+    if incoming["quote_date"] > current["quote_date"]:
+        return incoming
+    if incoming["quote_date"] < current["quote_date"]:
+        return current
+    current_close = current.get("quote_time") == "收盤" and str(current.get("data_source") or "").startswith("official")
+    incoming_close = incoming.get("quote_time") == "收盤" and str(incoming.get("data_source") or "").startswith("official")
+    if current_close and not incoming_close:
+        return current
+    incoming_official = (incoming.get("coverage") or {}).get("otc_source") == "official_close"
+    current_fallback = (current.get("coverage") or {}).get("otc_source") == "mis_fallback"
+    if incoming_official and current_fallback and incoming.get("rankings_valid"):
+        return incoming
+    if _coverage_received(incoming) < _coverage_received(current):
+        kept = dict(current)
+        notes = list(kept.get("notes") or [])
+        notes.append(
+            f"這次更新讀到的檔數比較少（{ _coverage_received(incoming) } / { _coverage_received(current) }），"
+            f"仍顯示 {kept.get('generated_at')} 的資料，沒有改成比較不完整的結果。"
+        )
+        kept["notes"] = notes
+        kept["refresh_kept"] = True
+        return kept
+    if (
+        not incoming_close
+        and current.get("quote_time")
+        and incoming.get("quote_time")
+        and incoming.get("quote_time") < current.get("quote_time")
+        and incoming.get("quote_time") != "收盤"
+    ):
+        return current
+    return incoming
+
+
+def _write_sector_snapshot(payload: dict) -> None:
+    if not payload.get("rankings_valid"):
+        return
+    previous = _read_sector_snapshot()
+    chosen = choose_snapshot(previous, payload)
+    if chosen is not payload:
+        return
+    SECTOR_LAST.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        SECTOR_LAST.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def loading_payload(error: str = "") -> dict:
+    with _BOARD_LOCK:
+        progress = dict(_BOARD.get("progress") or {})
+        stage = _BOARD.get("stage") or "starting"
+        started = _BOARD.get("started_at") or datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        status = "error" if error else "loading"
+    notes = [
+        "正在讀取全市場資料。"
+        f"上市 {progress.get('listed_received', 0)} / {progress.get('listed_expected', 0)}，"
+        f"上櫃 {progress.get('otc_received', 0)} / {progress.get('otc_expected', 0)}。"
+    ]
+    if error:
+        notes.append(f"讀取失敗：{error}")
+    return {
+        "market": "tw",
+        "status": status,
+        "stage": stage,
+        "progress": progress,
+        "generated_at": started,
+        "quote_date": "",
+        "quote_time": "",
+        "live": False,
+        "progress_ratio": 0,
+        "rankings_valid": False,
+        "rankings_provisional": False,
+        "coverage": {
+            "requested": progress.get("expected") or 0,
+            "received": progress.get("received") or 0,
+            "listed_requested": progress.get("listed_expected") or 0,
+            "listed_received": progress.get("listed_received") or 0,
+            "otc_requested": progress.get("otc_expected") or 0,
+            "otc_received": progress.get("otc_received") or 0,
+            "ratio": 0,
+            "trustworthy": False,
+            "provisional": False,
+        },
+        "total_value": None,
+        "up": None,
+        "down": None,
+        "notes": notes,
+        "sectors": [],
+        "themes": [],
+        "history_days": 0,
+        "history_dates": [],
+        "error": error,
+    }
+
+
+def _refresh_sectors_background() -> None:
+    global _REFRESHING
+    try:
+        payload = build_tw_sectors()
+        with _BOARD_LOCK:
+            current = _BOARD.get("payload")
+        chosen = choose_snapshot(current if current and current.get("sectors") else None, payload) or payload
+        CACHE._items["tw:sectors"] = (__import__("time").time(), chosen)
+        _write_sector_snapshot(chosen)
+        with _BOARD_LOCK:
+            _BOARD["payload"] = chosen
+            _BOARD["status"] = "ready"
+            _BOARD["error"] = ""
+            _BOARD["updated_at"] = chosen.get("generated_at")
+        _schedule_missing_market_retry(chosen)
+    except Exception as exc:
+        print(f"[tw] background refresh failed: {exc}")
+        with _BOARD_LOCK:
+            _BOARD["status"] = "error"
+            _BOARD["error"] = str(exc)
+            if _BOARD.get("payload"):
+                failed = dict(_BOARD["payload"])
+                failed["status"] = "error"
+                failed["error"] = str(exc)
+                notes = list(failed.get("notes") or [])
+                notes.append(f"背景更新失敗：{exc}")
+                failed["notes"] = notes
+                _BOARD["payload"] = failed
+    finally:
+        with _REFRESH_LOCK:
+            _REFRESHING = False
+
+
+_RETRY = {"delay": 30.0, "next_at": 0.0}
+
+
+def _official_otc_arrived() -> None:
+    _start_refresh()
+
+
+def _schedule_missing_market_retry(payload: dict) -> None:
+    coverage = payload.get("coverage") or {}
+    missing_otc = (coverage.get("otc_received") or 0) < max(1, int((coverage.get("otc_requested") or 0) * 0.75))
+    missing_listed = (coverage.get("listed_received") or 0) < max(1, int((coverage.get("listed_requested") or 0) * 0.75))
+    if not missing_otc and not missing_listed:
+        _RETRY["delay"] = 30.0
+        return
+    now = __import__("time").time()
+    if now < _RETRY["next_at"]:
+        return
+    delay = _RETRY["delay"]
+    _RETRY["next_at"] = now + delay
+    _RETRY["delay"] = min(delay * 2, 180.0)
+
+    def _later():
+        __import__("time").sleep(delay)
+        _start_refresh()
+
+    threading.Thread(target=_later, daemon=True).start()
+
+
+def _start_refresh() -> bool:
+    global _REFRESHING
+    with _REFRESH_LOCK:
+        if _REFRESHING:
+            return False
+        _REFRESHING = True
+    with _BOARD_LOCK:
+        ready = _BOARD.get("payload")
+        if not (ready and ready.get("status") == "ready" and ready.get("quote_date")):
+            _BOARD["status"] = "loading"
+        _BOARD["error"] = ""
+        _BOARD["started_at"] = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        _BOARD["stage"] = "starting"
+    threading.Thread(target=_refresh_sectors_background, daemon=True).start()
+    return True
+
+
 def get_tw_sectors() -> dict:
-    return CACHE.get("tw:sectors", LIVE_TTL, build_tw_sectors)
+    fresh = CACHE._fresh("tw:sectors", LIVE_TTL)
+    if fresh:
+        return fresh[1]
+    with _BOARD_LOCK:
+        current = _BOARD.get("payload")
+        status = _BOARD.get("status")
+        error = _BOARD.get("error") or ""
+    if current and current.get("quote_date") and current.get("sectors"):
+        age_ok = CACHE._fresh("tw:sectors", LIVE_TTL)
+        if age_ok and status == "ready":
+            return current
+        _start_refresh()
+        kept = dict(current)
+        kept["refreshing"] = True
+        kept["status"] = "ready"
+        notes = list(kept.get("notes") or [])
+        notes.insert(0, f"仍顯示 {kept.get('generated_at')} 的資料，背景正在更新。這不是比較新的行情。")
+        kept["notes"] = notes
+        return kept
+    if status == "error" and error and not current:
+        return loading_payload(error)
+    _start_refresh()
+    if current and current.get("quote_date"):
+        partial = dict(current)
+        partial["status"] = "loading"
+        return partial
+    if status == "error" and error:
+        return loading_payload(error)
+    return loading_payload()

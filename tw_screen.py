@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 
 from common import CACHE, NETWORK_ERRORS, TW_TZ
@@ -81,11 +82,26 @@ def is_caution(row: dict) -> bool:
     )
 
 
+def risk_flags(row: dict) -> list[str]:
+    flags = []
+    change = row.get("change_pct")
+    if change is not None and change >= 7:
+        flags.append("漲幅已高，接近這份名單的上限")
+    if change is not None and change < 0:
+        flags.append("今天收盤是下跌")
+    if row.get("inst_shares") is None:
+        flags.append("法人資料尚未公布，隔日開盤價格可能已經變動")
+    if row.get("margin_share") is not None and row["margin_share"] >= 20:
+        flags.append("融資增加占成交比重偏高")
+    return flags
+
+
 def public_row(row: dict, aligned: bool, streak: dict | None = None) -> dict:
     st = streak or {}
     reasons = reasons_for(row, aligned and row["inst_shares"] is not None)
     if st.get("inst_streak", 0) >= 2:
         reasons.insert(0, f"三大法人連買 {st['inst_streak']} 天")
+    flags = risk_flags(row)
     return {
         "code": row["code"],
         "name": row["name"],
@@ -102,6 +118,7 @@ def public_row(row: dict, aligned: bool, streak: dict | None = None) -> dict:
         "foreign_streak": st.get("foreign_streak", 0),
         "trust_streak": st.get("trust_streak", 0),
         "reasons": reasons,
+        "risks": flags,
     }
 
 
@@ -118,41 +135,51 @@ def build_report() -> dict:
         raise RuntimeError("讀不到上市行情。" + " ".join(errors[-2:]))
 
     otc_note = ""
-    try:
-        otc_date, otc = load_otc()
-        if otc_date != listed_date:
-            otc = []
-            otc_note = f"上櫃公開行情是 {otc_date}，與上市 {listed_date} 不同，這次先不併入。"
-    except NETWORK_ERRORS:
-        otc = []
-        otc_note = "櫃買中心暫時沒有回應，這次只列上市股票。"
-
     inst_date = None
     institutions = {}
     inst_error = ""
     day = date.fromisoformat(listed_date)
-    try:
-        listed_inst_date, listed_inst = load_listed_institutions(day)
-        if listed_inst_date == listed_date:
-            institutions.update(listed_inst)
-            inst_date = listed_inst_date
-        if otc:
-            otc_inst_date, otc_inst = load_otc_institutions(day)
-            if otc_inst_date == listed_date:
-                institutions.update(otc_inst)
-    except NETWORK_ERRORS as exc:
-        inst_error = str(exc)
+    otc = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        otc_f = pool.submit(lambda: CACHE.get(f"tw:otc:{listed_date}", 1800, load_otc))
+        listed_inst_f = pool.submit(load_listed_institutions, day)
+        otc_inst_f = pool.submit(load_otc_institutions, day)
+        streaks_f = pool.submit(lambda: CACHE.get(f"tw:streaks:{listed_date}", 6 * 3600, lambda: load_inst_streaks(listed_date)))
+        margin_f = pool.submit(lambda: CACHE.get(f"tw:margin:{listed_date}", 1800, build_margin_watch))
+        try:
+            otc_date, otc = otc_f.result()
+            if otc_date != listed_date:
+                otc = []
+                otc_note = f"上櫃公開行情是 {otc_date}，與上市 {listed_date} 不同，這次先不併入。"
+        except NETWORK_ERRORS:
+            otc = []
+            otc_note = "櫃買中心暫時沒有回應，這次只列上市股票。"
+        try:
+            listed_inst_date, listed_inst = listed_inst_f.result()
+            if listed_inst_date == listed_date:
+                institutions.update(listed_inst)
+                inst_date = listed_inst_date
+            if otc:
+                otc_inst_date, otc_inst = otc_inst_f.result()
+                if otc_inst_date == listed_date:
+                    institutions.update(otc_inst)
+        except NETWORK_ERRORS as exc:
+            inst_error = str(exc)
+        streaks = streaks_f.result()
+        try:
+            margin_rows, margin_date, margin_note = margin_f.result()
+        except NETWORK_ERRORS as exc:
+            margin_rows, margin_date, margin_note = [], None, f"融資資料暫時讀不到（{exc}）"
 
     rows = listed + otc
     attach_flow(rows, institutions)
     aligned = inst_date == listed_date and bool(institutions)
-    streaks = CACHE.get(f"tw:streaks:{listed_date}", 6 * 3600, lambda: load_inst_streaks(listed_date))
 
     if aligned:
         suitable = [public_row(row, True, streaks.get(row["code"])) for row in rows if is_suitable(row)]
         suitable.sort(key=lambda row: row["inst_value"] or 0, reverse=True)
         mode = "aligned"
-        headline = "收盤後：法人買超，而且股價還在漲、成交金額夠大的觀察名單。"
+        headline = "收盤後候選名單：法人買超，而且股價還在漲、成交金額夠大。排序依法人買超金額估計，不是預期報酬。"
     else:
         suitable = [public_row(row, False, streaks.get(row["code"])) for row in rows if is_intraday_candidate(row)]
         suitable.sort(key=lambda row: row["trade_value"], reverse=True)
@@ -176,14 +203,6 @@ def build_report() -> dict:
         if (streaks.get(row["code"]) or {}).get("inst_streak", 0) >= 3 and row["trade_value"] >= MIN_TRADE_VALUE
     ]
     streak_rows.sort(key=lambda r: (r["inst_streak"], r["inst_value"] or 0, r["trade_value"]), reverse=True)
-    margin_rows, margin_date, margin_note = [], None, ""
-    try:
-        margin_rows, margin_date, margin_note = CACHE.get(
-            f"tw:margin:{listed_date}", 1800, build_margin_watch
-        )
-    except NETWORK_ERRORS as exc:
-        margin_note = f"融資資料暫時讀不到（{exc}）"
-
     return {
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M"),
         "quote_date": listed_date,
@@ -196,7 +215,7 @@ def build_report() -> dict:
             "成交金額至少 1 億元",
             "三大法人合計買超，且外資或投信至少一方買超",
             "股價上漲，漲幅低於 9.5%",
-            "依法人買賣超股數乘上收盤價排序",
+            "依法人買賣超股數乘上收盤價排序，不是依預期報酬",
         ],
         "market": {
             "listed_value": round(sum(row["trade_value"] for row in listed)),

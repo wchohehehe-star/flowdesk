@@ -7,12 +7,23 @@ import hmac
 import html
 import json
 import os
+import secrets
 import threading
+import time
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from data_api import (
+    api_token,
+    bearer_from_header,
+    build_data_snapshot,
+    endpoint_enabled,
+    parse_symbols,
+    query_has_token,
+    token_matches,
+)
 from tw_brokers import get_broker_report, get_broker_scan, get_special_monitor, get_stock_chart
 from tw_screen import get_report
 from tw_sectors import get_tw_sectors
@@ -21,8 +32,17 @@ from us_sectors import get_us_sectors
 HOST = os.environ.get("FLOWDESK_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT") or os.environ.get("FLOWDESK_PORT", "8765"))
 PASSWORD = os.environ.get("FLOWDESK_PASSWORD", "")
-AUTH_TOKEN = hmac.new(PASSWORD.encode(), b"flowdesk-login-v1", hashlib.sha256).hexdigest() if PASSWORD else ""
 COOKIE_NAME = "flowdesk_auth"
+SESSION_TTL = 7 * 24 * 3600
+LOGIN_WINDOW = 15 * 60
+LOGIN_LIMIT = 8
+API_FAIL_LIMIT = 20
+_AUTH_LOCK = threading.Lock()
+_LOGIN_FAILS: dict[str, list[float]] = {}
+_API_FAILS: dict[str, list[float]] = {}
+_GLOBAL_LOGIN_FAILS: list[float] = []
+THROTTLE_KEY_CAP = 1024
+_REQUESTS = threading.BoundedSemaphore(32)
 STATIC = (Path(__file__).resolve().parent / "static").resolve()
 EXTRA_HOSTS = {h.strip().lower() for h in os.environ.get("FLOWDESK_ALLOWED_HOSTS", "").split(",") if h.strip()}
 
@@ -42,9 +62,99 @@ SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "Cache-Control": "no-store",
 }
+
+
+def public_bind() -> bool:
+    return HOST not in {"127.0.0.1", "localhost", "::1"} or bool(os.environ.get("RENDER"))
+
+
+def password_configured() -> bool:
+    return bool(PASSWORD)
+
+
+def secrets_match(left: str, right: str) -> bool:
+    return hmac.compare_digest(
+        hashlib.sha256(left.encode("utf-8")).digest(),
+        hashlib.sha256(right.encode("utf-8")).digest(),
+    )
+
+
+def issue_session() -> str:
+    expires = str(int(time.time()) + SESSION_TTL)
+    nonce = secrets.token_hex(16)
+    signature = hmac.new(PASSWORD.encode(), f"{expires}.{nonce}".encode(), hashlib.sha256).hexdigest()
+    return f"{expires}.{nonce}.{signature}"
+
+
+def session_valid(value: str) -> bool:
+    parts = (value or "").split(".")
+    if len(parts) != 3 or not PASSWORD:
+        return False
+    expires, nonce, signature = parts
+    if not expires.isdigit() or int(expires) < int(time.time()):
+        return False
+    expected = hmac.new(PASSWORD.encode(), f"{expires}.{nonce}".encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(signature, expected)
+
+
+def client_key(handler) -> str:
+    """Local binds ignore forwarding headers. On Render, docs say the client is the first X-Forwarded-For hop."""
+    peer = handler.client_address[0] if handler.client_address else "unknown"
+    if not public_bind():
+        return peer
+    forwarded = handler.headers.get("X-Forwarded-For") or ""
+    hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+    if hops:
+        return hops[0]
+    return peer
+
+
+def _trim_bucket(bucket: dict[str, list[float]]) -> None:
+    if len(bucket) <= THROTTLE_KEY_CAP:
+        return
+    oldest = sorted(bucket, key=lambda key: bucket[key][-1] if bucket[key] else 0)
+    for key in oldest[: len(bucket) - THROTTLE_KEY_CAP]:
+        bucket.pop(key, None)
+
+
+def too_many(bucket: dict[str, list[float]], key: str, limit: int) -> bool:
+    now = time.time()
+    with _AUTH_LOCK:
+        recent = [stamp for stamp in bucket.get(key, []) if now - stamp < LOGIN_WINDOW]
+        if recent:
+            bucket[key] = recent
+        else:
+            bucket.pop(key, None)
+        _trim_bucket(bucket)
+        return len(recent) >= limit
+
+
+def note_failure(bucket: dict[str, list[float]], key: str) -> None:
+    with _AUTH_LOCK:
+        bucket.setdefault(key, []).append(time.time())
+        _trim_bucket(bucket)
+
+
+def login_delay(key: str) -> float:
+    now = time.time()
+    with _AUTH_LOCK:
+        key_fails = [stamp for stamp in _LOGIN_FAILS.get(key, []) if now - stamp < LOGIN_WINDOW]
+        global_fails = [stamp for stamp in _GLOBAL_LOGIN_FAILS if now - stamp < LOGIN_WINDOW]
+        _GLOBAL_LOGIN_FAILS[:] = global_fails
+    # A correct password is never rejected just because other people failed.
+    steps = max(len(key_fails), min(len(global_fails), 6))
+    return min(0.25 * (2 ** max(steps - 1, 0)), 2.0) if steps else 0.0
+
+
+def note_login_failure(key: str) -> None:
+    note_failure(_LOGIN_FAILS, key)
+    with _AUTH_LOCK:
+        _GLOBAL_LOGIN_FAILS.append(time.time())
+        if len(_GLOBAL_LOGIN_FAILS) > 200:
+            del _GLOBAL_LOGIN_FAILS[:-200]
 
 
 def host_allowed(header: str | None) -> bool:
@@ -124,25 +234,33 @@ class Handler(BaseHTTPRequestHandler):
         self.send_body(303, b"", "text/plain; charset=utf-8", {"Location": location, **(extra_headers or {})})
 
     def cookie_secure(self) -> bool:
+        if public_bind():
+            return True
         return os.environ.get("FLOWDESK_COOKIE_SECURE") == "1" or self.headers.get("X-Forwarded-Proto") == "https"
 
     def auth_cookie(self, value: str) -> str:
-        parts = [f"{COOKIE_NAME}={value}", "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=2592000"]
+        parts = [f"{COOKIE_NAME}={value}", "Path=/", "HttpOnly", "SameSite=Lax", f"Max-Age={SESSION_TTL}"]
         if self.cookie_secure():
             parts.append("Secure")
         return "; ".join(parts)
 
     def authorized(self) -> bool:
         if not PASSWORD:
-            return True
+            return not public_bind()
         for part in (self.headers.get("Cookie") or "").split(";"):
             name, _, value = part.strip().partition("=")
             if name == COOKIE_NAME:
-                return hmac.compare_digest(value, AUTH_TOKEN)
+                return session_valid(value)
         return False
 
     def check_auth(self, path: str) -> bool:
-        if not PASSWORD or self.authorized() or path in {"/login", "/style.css", "/healthz"}:
+        public_static = {"/login", "/style.css", "/healthz", "/manifest.webmanifest", "/icon.svg", "/app.js"}
+        if public_bind() and not password_configured():
+            if path in {"/healthz", "/login", "/style.css"}:
+                return True
+            self.send_body(503, "登入尚未設定".encode("utf-8"), "text/plain; charset=utf-8")
+            return False
+        if not PASSWORD or self.authorized() or path in public_static:
             return True
         if path.startswith("/api/"):
             self.send_json(401, {"error": "請先登入"})
@@ -158,8 +276,10 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         if path == "/logout":
-            expired = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
-            self.send_redirect("/login" if PASSWORD else "/", {"Set-Cookie": expired})
+            self.send_body(405, "請用登出按鈕".encode("utf-8"), "text/plain; charset=utf-8")
+            return
+        if path == "/api/data":
+            self.handle_data_api(parsed)
             return
         if not self.check_auth(path):
             return
@@ -167,7 +287,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"ok": True})
             return
         if path == "/login":
-            if not PASSWORD or self.authorized():
+            if (not PASSWORD and not public_bind()) or self.authorized():
                 query = urllib.parse.parse_qs(parsed.query)
                 self.send_redirect(safe_next((query.get("next") or ["/"])[0]))
                 return
@@ -230,18 +350,77 @@ class Handler(BaseHTTPRequestHandler):
 
     do_HEAD = do_GET
 
+    def handle_data_api(self, parsed):
+        query = urllib.parse.parse_qs(parsed.query)
+        if query_has_token(query):
+            self.send_json(400, {"error": "token must be sent in the Authorization header"})
+            return
+        if not endpoint_enabled():
+            self.send_json(503, {"error": "data endpoint disabled"})
+            return
+        provided = bearer_from_header(self.headers.get("Authorization"))
+        if not token_matches(provided, api_token()):
+            key = client_key(self)
+            if too_many(_API_FAILS, key, API_FAIL_LIMIT):
+                self.send_json(429, {"error": "too many requests"})
+                return
+            note_failure(_API_FAILS, key)
+            self.send_json(401, {"error": "unauthorized"})
+            return
+        try:
+            symbols = parse_symbols((query.get("symbols") or [""])[0])
+            self.send_json(200, build_data_snapshot(symbols))
+        except ValueError as exc:
+            self.send_json(400, {"error": str(exc)})
+        except Exception:
+            self.send_json(502, {"error": "data unavailable"})
+
+    def do_PUT(self):
+        self._reject_data_write()
+
+    def do_PATCH(self):
+        self._reject_data_write()
+
+    def do_DELETE(self):
+        self._reject_data_write()
+
+    def _reject_data_write(self):
+        if not host_allowed(self.headers.get("Host")):
+            self.send_body(403, "不允許的主機名稱".encode("utf-8"), "text/plain; charset=utf-8")
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/data":
+            self.send_json(405, {"error": "GET only"})
+            return
+        self.send_json(404, {"error": "not found"})
+
     def do_POST(self):
         if not host_allowed(self.headers.get("Host")):
             self.send_body(403, "不允許的主機名稱".encode("utf-8"), "text/plain; charset=utf-8")
             return
         path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/data":
+            self.send_json(405, {"error": "GET only"})
+            return
         if path == "/logout":
+            if not self._same_origin():
+                self.send_body(403, "forbidden".encode("utf-8"), "text/plain; charset=utf-8")
+                return
             expired = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+            if self.cookie_secure():
+                expired += "; Secure"
             self.send_redirect("/login" if PASSWORD else "/", {"Set-Cookie": expired})
             return
         if path != "/login" or not PASSWORD:
             self.send_json(404, {"error": "not found"})
             return
+        if not self._same_origin():
+            self.send_body(403, "forbidden".encode("utf-8"), "text/plain; charset=utf-8")
+            return
+        key = client_key(self)
+        delay = login_delay(key)
+        if delay:
+            time.sleep(delay)
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > 4096:
             self.send_body(400, "bad request".encode("utf-8"), "text/plain; charset=utf-8")
@@ -249,13 +428,33 @@ class Handler(BaseHTTPRequestHandler):
         form = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
         next_url = safe_next((form.get("next") or ["/"])[0])
         submitted = (form.get("password") or [""])[0]
-        if hmac.compare_digest(submitted, PASSWORD):
-            self.send_redirect(next_url, {"Set-Cookie": self.auth_cookie(AUTH_TOKEN)})
+        if secrets_match(submitted, PASSWORD):
+            self.send_redirect(next_url, {"Set-Cookie": self.auth_cookie(issue_session())})
         else:
+            note_login_failure(key)
             self.send_redirect(f"/login?error=1&next={urllib.parse.quote(next_url, safe='')}")
 
+    def _same_origin(self) -> bool:
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if site in {"cross-site", "same-site"}:
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not origin:
+            return site in {"", "same-origin", "none"}
+        if origin.lower() == "null":
+            # Old pages sent Referrer-Policy: no-referrer, so Chrome posts Origin: null.
+            # Accept that only when the browser also says the request is same-origin.
+            return site == "same-origin"
+        parsed = urllib.parse.urlsplit(origin)
+        return parsed.netloc.lower() == host
+
     def log_message(self, fmt, *args):
-        print("[%s] %s" % (self.log_date_time_string(), fmt % args))
+        message = fmt % args
+        lowered = message.lower()
+        if "authorization" in lowered or "bearer " in lowered or "token=" in lowered:
+            message = "[redacted]"
+        print("[%s] %s" % (self.log_date_time_string(), message))
 
 
 class Server(ThreadingHTTPServer):

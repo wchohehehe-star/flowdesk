@@ -19,7 +19,7 @@
     </div>
     <div class="actions">
       <span id="live" class="live" hidden></span>
-      <a class="logout" href="/logout">登出</a>
+      <form class="logout" method="post" action="/logout"><button type="submit">登出</button></form>
       <button id="refresh" type="button">重新整理</button>
     </div>
   </header>
@@ -32,10 +32,11 @@
     <button type="button" class="tab" data-view="watch">★ 自選股</button>
   </nav>
 
-  <p class="notice">用公開成交資料看錢往哪個族群移動，再從族群裡挑量價配合的股票。這是研究篩選，不是買賣建議，也不預測報酬。</p>
+  <p class="notice">這裡看的是成交金額或成交量的相對變化，不是實際量到的資金進出，也不是買進或賣出訊號。這是研究篩選，不預測報酬。</p>
 
   <main>
     <section id="view-tw" class="view">
+      <p class="coverage-banner" id="tw-coverage" hidden></p>
       <div class="temp-bar" id="tw-temp"></div>
       <div class="temp-bar" id="tw-position"></div>
       <div class="session-grid" id="tw-session"></div>
@@ -55,8 +56,8 @@
       <div class="flow-chart" id="tw-flow"></div>
       <div class="map" id="tw-map"></div>
       <div class="flows">
-        <div class="flow-box"><h2>資金移入</h2><ol id="tw-in"></ol></div>
-        <div class="flow-box"><h2>資金移出</h2><ol id="tw-out"></ol></div>
+        <div class="flow-box"><h2>資金移入</h2><p class="muted">成交金額比重上升，而且價格也在漲。不是實際量到的資金流入。</p><ol id="tw-in"></ol></div>
+        <div class="flow-box"><h2>資金移出</h2><p class="muted">成交金額比重下降，而且價格也在跌。不是實際量到的資金流出。</p><ol id="tw-out"></ol></div>
       </div>
       <div class="detail" id="tw-detail"></div>
       <ul class="notes" id="tw-notes"></ul>
@@ -90,7 +91,7 @@
       <div class="stats" id="screen-stats"></div>
       <p class="explain" id="screen-rules"></p>
       <div class="subtabs">
-        <button type="button" class="chip active" data-list="suitable">觀察名單</button>
+        <button type="button" class="chip active" data-list="suitable">候選名單</button>
         <button type="button" class="chip" data-list="streaks">法人連買 3 日+</button>
         <button type="button" class="chip" data-list="hot">成交金額最多</button>
         <button type="button" class="chip" data-list="caution">法人買超但股價下跌</button>
@@ -101,7 +102,7 @@
 
     <section id="view-brokers" class="view" hidden>
       <div class="watch-add">
-        <button id="broker-monitor-btn" type="button">監控黃金配對（誰開始買了）</button>
+        <button id="broker-monitor-btn" type="button">監控分點配對（誰開始買了）</button>
         <button id="broker-scan-btn" type="button">即時掃描熱門中型股</button>
         <input id="broker-input" type="text" value="2330" placeholder="或輸入單一股票代號（例：2330）" autocomplete="off">
         <button id="broker-btn" type="button">查單檔</button>
@@ -112,7 +113,7 @@
         <button type="button" class="chip" data-code="2454">2454 聯發科</button>
         <button type="button" class="chip" data-code="2382">2382 廣達</button>
       </div>
-      <p class="explain">黃金配對開始買時，只把「進場後不超過 3 個交易日、股價還沒漲滿 4%，而且最近 3 次已走完的大買裡至少 2 次超額為正」算成可以跟。股價已經先漲、或最近幾次失效的，會留在表上但不再算進場。下面的掃描說明仍是找出配對用的歷史條件。</p>
+      <p class="explain">這些分點配對的勝率，是用挑出配對的同一段歷史算出來的，還沒有做樣本外驗證。樣本少於 20 次的配對一律標成「觀察中（樣本太少）」，不能當成已證明的技術，也不是買進訊號。勝率旁邊會寫實際次數，例如 4 次中 4 次。</p>
       <div class="stats" id="broker-stats"></div>
       <div id="broker-table"></div>
     </section>
