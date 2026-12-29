@@ -136,7 +136,7 @@ def load_listed(day: date) -> tuple[str, list[dict]]:
 
 
 def load_otc() -> tuple[str, list[dict]]:
-    payload = fetch_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes")
+    payload = fetch_json("https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes", timeout=40)
     if not payload:
         raise RuntimeError("櫃買行情是空的")
     quote_date = roc_to_iso(str(payload[0].get("Date", "")))
@@ -881,16 +881,23 @@ def latest_margin_day(start: date | None = None) -> dict | None:
 
 def load_margin_history(before_iso: str, count: int = 20) -> list[dict]:
     start = date.fromisoformat(before_iso) - timedelta(days=1)
+    candidates = [day for day in recent_days(36, start) if day.weekday() < 5]
     found = []
-    for candidate in recent_days(36, start):
-        if candidate.weekday() >= 5:
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for payload in pool.map(load_margin_day, candidates):
+            if payload and payload["date"] < before_iso:
+                found.append(payload)
+    found.sort(key=lambda item: item["date"], reverse=True)
+    unique = []
+    seen = set()
+    for payload in found:
+        if payload["date"] in seen:
             continue
-        payload = load_margin_day(candidate)
-        if payload and payload["date"] < before_iso:
-            found.append(payload)
-        if len(found) >= count:
+        seen.add(payload["date"])
+        unique.append(payload)
+        if len(unique) >= count:
             break
-    return found
+    return unique
 
 
 def _futures_pick(rows: list[dict], contract: str) -> dict | None:
