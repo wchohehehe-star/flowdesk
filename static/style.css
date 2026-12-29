@@ -319,3 +319,30 @@ td.empty { color: var(--muted); }
   .detail { padding: 12px; }
   th, td { padding: 8px; font-size: 13px; }
 }
+
+@media (max-width: 430px) {
+  .top, .tabs, .notice, main, .status { width: min(1180px, calc(100% - 16px)); }
+  h1 { font-size: 22px; }
+  .tabs { flex-wrap: wrap; overflow: visible; }
+  .tab, .chip, button { min-height: 40px; }
+  .stats, .metrics { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .stat strong { font-size: 16px; }
+  .flow-row {
+    grid-template-columns: minmax(0, 1fr) 4.4rem;
+    gap: 6px;
+  }
+  .flow-name { grid-column: 1 / -1; }
+  .windows input[type="range"] { width: min(220px, 62vw); }
+  .watch-add { flex-direction: column; }
+  .watch-add input, .watch-add button { width: 100%; }
+  table { min-width: 560px; }
+  th, td { padding: 8px 7px; font-size: 13px; }
+  th:first-child, td:first-child {
+    position: sticky;
+    left: 0;
+    background: var(--card);
+    z-index: 1;
+  }
+  .map { gap: 6px; }
+  .tile { flex-basis: calc(50% - 6px) !important; min-height: 78px; }
+}
