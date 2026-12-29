@@ -363,6 +363,22 @@ td.empty { color: var(--muted); }
 .chart-body { margin-top: 12px; }
 .chart-body svg { width: 100%; height: auto; display: block; }
 
+.hold-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  padding: 12px;
+  margin-top: 8px;
+}
+.hold-row span { white-space: normal; line-height: 1.4; }
+#hold-detail a { margin-right: 8px; }
+
 @media (max-width: 800px) {
   h1 { font-size: 24px; }
   .top { align-items: start; flex-direction: column; padding-top: 16px; }

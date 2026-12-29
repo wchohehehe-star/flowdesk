@@ -1,0 +1,57 @@
+name: publish-hold
+
+on:
+  schedule:
+    # 09:15 Asia/Taipei, once a day.
+    - cron: "15 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b
+        with:
+          python-version: "3.12"
+      - name: Fetch the previous hold snapshot
+        run: |
+          set -euo pipefail
+          rm -f /tmp/previous_hold_screen.json
+          if git fetch origin data && git show origin/data:hold_screen.json > /tmp/previous_hold_screen.json; then
+            echo "previous hold snapshot loaded"
+          else
+            rm -f /tmp/previous_hold_screen.json
+            echo "no previous hold snapshot"
+          fi
+      - name: Build and validate the hold screen
+        run: python3 publish_hold.py
+      - name: Publish only the hold file
+        run: |
+          set -euo pipefail
+          if [ ! -f hold_screen.json ]; then
+            echo "no new hold snapshot to publish"
+            exit 0
+          fi
+          cp hold_screen.json /tmp/hold_screen.json
+          git config user.name "github-actions"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch origin data; then
+            git checkout -B data origin/data
+          else
+            git checkout --orphan data
+            git rm -rf . || true
+          fi
+          cp /tmp/hold_screen.json hold_screen.json
+          git add hold_screen.json
+          if git diff --cached --quiet; then
+            echo "hold snapshot unchanged"
+            exit 0
+          fi
+          git commit -m "Publish validated mid/long-term hold screen"
+          git push origin data

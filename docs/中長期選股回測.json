@@ -1,0 +1,27 @@
+{
+  "rule": "符合條件，季底形成，申報日對齊，隔日收盤進場",
+  "cost": 0.001,
+  "universe": 400,
+  "missing_prices": 0,
+  "survivorship": "股票池來自目前仍在 SEC 對照表、且今天仍有價格的公司。下市公司大多不在樣本裡，結果會偏樂觀。",
+  "benchmark": "SPY 價格報酬，未含完整股息再投資。",
+  "horizons": {
+    "1": {
+      "n_dates": 31,
+      "avg_names": 59.1,
+      "avg_portfolio": 0.1682,
+      "avg_spy": 0.1474,
+      "avg_excess": 0.0207,
+      "beat_share": 0.613
+    },
+    "3": {
+      "n_dates": 23,
+      "avg_names": 52.9,
+      "avg_portfolio": 0.4912,
+      "avg_spy": 0.4805,
+      "avg_excess": 0.0107,
+      "beat_share": 0.652
+    }
+  },
+  "verdict": "這套篩選還沒有被證明比 SPY 更好。這是風險過濾，不是買進清單。"
+}
