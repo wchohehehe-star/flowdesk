@@ -129,6 +129,7 @@ class LowCoverageUiPayloadTests(unittest.TestCase):
             "load_twii_closes": tw_sectors.load_twii_closes,
             "load_otc_closes": tw_sectors.load_otc_closes,
             "load_inst_streaks": tw_sectors.load_inst_streaks,
+            "_after_close_now": tw_sectors._after_close_now,
         }
         tw_sectors.get_companies = fake_companies
         tw_sectors.load_companies = fake_companies
@@ -143,6 +144,7 @@ class LowCoverageUiPayloadTests(unittest.TestCase):
         tw_sectors.load_twii_closes = lambda: (_ for _ in ()).throw(RuntimeError("skip"))
         tw_sectors.load_otc_closes = lambda: (_ for _ in ()).throw(RuntimeError("skip"))
         tw_sectors.load_inst_streaks = lambda _date: {}
+        tw_sectors._after_close_now = lambda: False
         try:
             from common import CACHE
 
@@ -157,7 +159,7 @@ class LowCoverageUiPayloadTests(unittest.TestCase):
 
         self.assertFalse(payload["rankings_valid"])
         self.assertFalse(payload["coverage"]["trustworthy"])
-        self.assertTrue(any("覆蓋不足" in note for note in payload["notes"]))
+        self.assertTrue(any("覆蓋不足" in note or "暫不可用" in note for note in payload["notes"]))
 
 
 if __name__ == "__main__":

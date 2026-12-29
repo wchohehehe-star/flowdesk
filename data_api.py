@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import os
 import re
+import threading
 from datetime import datetime
 
 from common import CACHE, NETWORK_ERRORS, TW_TZ
@@ -15,9 +16,9 @@ from tw_data import (
     load_institutions,
     load_live_quotes,
 )
-from tw_screen import get_report
+from tw_screen import build_report, get_report
 from tw_sectors import get_tw_sectors
-from us_sectors import fetch_bars, get_us_sectors
+from us_sectors import build_us_sectors, fetch_bars, get_us_sectors
 
 TW_SYMBOL = re.compile(r"^[0-9]{4,6}[A-Z]?$")
 US_SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
@@ -221,16 +222,42 @@ def _sector_summary(rows: list[dict], kind: str) -> list[dict]:
     return packed
 
 
+_INFLIGHT: set[str] = set()
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def _cached_or_loading(key: str, ttl: float, build, loading: dict) -> dict:
+    fresh = CACHE._fresh(key, ttl)
+    if fresh:
+        return fresh[1]
+
+    def _run():
+        try:
+            CACHE.get(key, ttl, build)
+        except Exception as exc:
+            print(f"[data] background {key} failed: {exc}")
+        finally:
+            with _INFLIGHT_LOCK:
+                _INFLIGHT.discard(key)
+
+    with _INFLIGHT_LOCK:
+        start = key not in _INFLIGHT
+        if start:
+            _INFLIGHT.add(key)
+    if start:
+        threading.Thread(target=_run, daemon=True).start()
+    return loading
+
+
 def build_data_snapshot(symbols: list[str]) -> dict:
     tw = get_tw_sectors()
-    us = get_us_sectors()
-    screen = get_report()
+    us = _cached_or_loading("us:sectors", 300, build_us_sectors, {"status": "loading", "sectors": [], "fine": [], "last_day": ""})
+    screen = _cached_or_loading("tw:screen", 180, build_report, {"status": "loading", "quote_date": "", "inst_date": "", "generated_at": ""})
     companies, _notes = get_companies()
     live_quotes = {}
-    try:
-        live_quotes, _d, _t, _n, _c = CACHE.get("tw:live-quotes", 45, lambda: load_live_quotes(companies))
-    except RuntimeError:
-        live_quotes = {}
+    cached_quotes = CACHE._fresh("tw:live-quotes", 45)
+    if cached_quotes:
+        live_quotes = cached_quotes[1][0]
     inst_date = screen.get("inst_date") or screen.get("quote_date")
     institutions = {}
     inst_notes = []
@@ -243,7 +270,9 @@ def build_data_snapshot(symbols: list[str]) -> dict:
 
     lookups = {}
     for symbol in symbols:
-        if TW_SYMBOL.match(symbol) or symbol[:1].isdigit():
+        if tw.get("status") == "loading" and not live_quotes:
+            lookups[symbol] = {"symbol": symbol, "available": False, "reason": "行情還在讀取"}
+        elif TW_SYMBOL.match(symbol) or symbol[:1].isdigit():
             lookups[symbol] = _lookup_tw(symbol, companies, live_quotes, institutions, screen_rows)
         elif US_SYMBOL.match(symbol):
             lookups[symbol] = _lookup_us(symbol)
@@ -255,8 +284,14 @@ def build_data_snapshot(symbols: list[str]) -> dict:
         quality = "otc_missing"
     elif coverage.get("listed_missing"):
         quality = "listed_missing"
+    elif tw.get("status") == "loading":
+        quality = "loading"
+    elif tw.get("status") == "error":
+        quality = "error"
     elif tw.get("stale"):
         quality = "stale"
+    elif tw.get("rankings_provisional"):
+        quality = "provisional"
     elif tw.get("rankings_valid"):
         quality = "ok"
     else:
@@ -278,6 +313,10 @@ def build_data_snapshot(symbols: list[str]) -> dict:
             "tw_stale": bool(tw.get("stale")),
             "tw_stale_generated_at": tw.get("stale_generated_at"),
             "tw_coverage": coverage,
+            "tw_status": tw.get("status") or "ready",
+            "tw_progress": tw.get("progress") or {},
+            "tw_missing_large": tw.get("missing_large") or [],
+            "tw_rankings_provisional": bool(tw.get("rankings_provisional")),
             "notes": list(tw.get("notes") or []) + inst_notes,
         },
         "tw_sectors": {

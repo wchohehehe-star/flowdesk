@@ -704,7 +704,9 @@ function renderSpark(path, todayShare, quoteDate) {
 function renderTw() {
   const data = state.data.tw;
   if (!data) return;
-  const session = data.live ? `盤中 ${data.quote_time}（約 20 秒延遲）` : `${data.quote_date} 收盤`;
+  const session = data.status === "loading" && !data.quote_date
+    ? "正在讀取全市場資料"
+    : data.live ? `盤中 ${data.quote_time}（約 20 秒延遲）` : `${data.quote_date || ""} ${data.quote_time === "收盤" ? "收盤" : (data.quote_time || "")}`.trim();
   const themes = data.themes || [];
   const useThemes = state.twGroup === "theme" && themes.length > 0;
   if (state.twGroup === "theme" && !themes.length) state.twGroup = "industry";
@@ -718,12 +720,16 @@ function renderTw() {
   slider.value = String(days);
   $("#tw-day-label").textContent = `近 ${days} 日`;
   const baseDate = (data.history_dates || [])[days - 1] || data.base_date;
-  $("#headline").textContent = data.coverage && data.coverage.otc_missing
+  $("#headline").textContent = data.status === "loading" && !data.quote_date
+    ? "正在讀取全市場資料，完成的部分會先顯示。"
+    : data.status === "error"
+    ? `讀取失敗：${data.error || "來源沒有回應"}`
+    : data.coverage && data.coverage.otc_missing
     ? `${session}。缺上櫃資料，族群排行暫不可用。`
     : data.coverage && data.coverage.listed_missing
     ? `${session}。缺上市資料，族群排行暫不可用。`
     : data.rankings_valid === false
-    ? `${session}。即時行情覆蓋不足，族群排名先不顯示。`
+    ? `${session}。行情覆蓋不足，族群排名先不顯示。`
     : data.has_baseline || days > 1
     ? `${session}，與 ${baseDate || "較早交易日"} 比較各${useThemes ? "主題" : "族群"}分到的成交金額比重。`
     : `${session}。前一交易日資料暫缺，先用加權漲跌排序。`;
@@ -750,7 +756,11 @@ function renderTw() {
   const coverage = data.coverage || {};
   const rankingsValid = data.rankings_valid !== false;
   const coverageBox = $("#tw-coverage");
-  if (!rankingsValid) {
+  if (data.status === "loading" && !data.quote_date) {
+    coverageBox.hidden = false;
+    const progress = data.progress || {};
+    coverageBox.textContent = `正在讀取全市場資料。上市 ${progress.listed_received || 0} / ${progress.listed_expected || "?"}，上櫃 ${progress.otc_received || 0} / ${progress.otc_expected || "?"}。`;
+  } else if (!rankingsValid) {
     coverageBox.hidden = false;
     if (coverage.otc_missing) {
       coverageBox.textContent = "缺上櫃資料，族群排行暫不可用。下面的成交金額和漲跌家數不能當成全市場結果。";
@@ -758,11 +768,23 @@ function renderTw() {
       coverageBox.textContent = "缺上市資料，族群排行暫不可用。下面的成交金額和漲跌家數不能當成全市場結果。";
     } else {
       coverageBox.textContent =
-        `即時行情覆蓋不足，族群排名目前不可信。讀到 ${coverage.received ?? "?"} / ${coverage.requested ?? "?"} 檔` +
+        `行情覆蓋不足，族群排名目前不可信。讀到 ${coverage.received ?? "?"} / ${coverage.requested ?? "?"} 檔` +
         `（上市 ${coverage.listed_received ?? "?"} / ${coverage.listed_requested ?? "?"}，` +
         `上櫃 ${coverage.otc_received ?? "?"} / ${coverage.otc_requested ?? "?"}）。` +
         "下面的成交金額、漲跌家數和族群長條不要當成全市場結果。";
     }
+  } else if (data.status === "loading" || data.status === "error") {
+    coverageBox.hidden = false;
+    const progress = data.progress || {};
+    coverageBox.textContent = data.status === "error"
+      ? `讀取失敗：${data.error || "來源沒有回應"}。畫面不會一直轉，可再按重新整理。`
+      : `正在讀取全市場資料。上市 ${progress.listed_received || 0} / ${progress.listed_expected || "?"}，上櫃 ${progress.otc_received || 0} / ${progress.otc_expected || "?"}。`;
+  } else if (data.rankings_provisional || (coverage.ratio != null && coverage.ratio < 0.95)) {
+    coverageBox.hidden = false;
+    const pct = coverage.ratio == null ? "?" : `${(coverage.ratio * 100).toFixed(1)}%`;
+    const missing = (data.missing_large || []).map((row) => `${row.name} ${row.code}`).join("、");
+    coverageBox.textContent = `行情覆蓋 ${pct}，低於 95%。族群排行先標成暫定，不是完整全市場結果。` +
+      (missing ? `前一交易日成交較大、這次沒讀到的股票：${missing}。` : "");
   } else if (data.stale) {
     coverageBox.hidden = false;
     coverageBox.textContent = `先顯示上次資料（${data.stale_generated_at || data.generated_at}），新資料讀取中。這不是此刻的即時結果。`;
@@ -774,7 +796,7 @@ function renderTw() {
     stat("行情", session),
     stat("全市場成交（估）", rankingsValid ? money(data.total_value) : "覆蓋不足"),
     stat("上漲 / 下跌家數", rankingsValid ? `${data.up} / ${data.down}` : "覆蓋不足"),
-    stat("行情覆蓋", coverage.requested ? `${coverage.received} / ${coverage.requested} 檔` : "—"),
+    stat("行情覆蓋", coverage.requested ? `${coverage.received} / ${coverage.requested} 檔（${((coverage.ratio || 0) * 100).toFixed(1)}%）` : "讀取中"),
     stat("法人資料", data.has_institutions ? "已併入" : data.live ? "收盤後公布" : "尚未公布")
   );
 
@@ -1425,10 +1447,10 @@ async function load(view, quiet = false) {
       $("#status").textContent = payload.stale
         ? `先顯示上次資料（${payload.stale_generated_at || payload.generated_at}），新資料讀取中。`
         : `更新時間 ${payload.generated_at}`;
-      if (payload.stale) {
+      if (payload.stale || payload.status === "loading") {
         setTimeout(() => {
           if (state.view === view) load(view, true);
-        }, 4000);
+        }, 2500);
       }
     }
   } catch (error) {

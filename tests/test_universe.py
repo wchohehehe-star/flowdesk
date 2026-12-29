@@ -144,14 +144,18 @@ class StaleSectorDisclosureTests(unittest.TestCase):
             "notes": [],
             "total_value": 1,
         }
-        with patch.object(tw_sectors, "_read_sector_snapshot", return_value=snapshot), patch.object(
-            tw_sectors, "_refresh_sectors_background"
-        ), patch.object(tw_sectors.CACHE, "_fresh", return_value=None):
-            tw_sectors._REFRESHING = False
+        with patch.object(tw_sectors, "_start_refresh", return_value=True), patch.object(
+            tw_sectors.CACHE, "_fresh", return_value=None
+        ):
+            tw_sectors._BOARD["payload"] = snapshot
+            tw_sectors._BOARD["status"] = "ready"
+            tw_sectors._BOARD["error"] = ""
             payload = tw_sectors.get_tw_sectors()
         self.assertTrue(payload["stale"])
         self.assertEqual(payload["stale_generated_at"], "2026-12-29 13:00:00")
         self.assertTrue(any("上次資料" in note and "13:00:00" in note for note in payload["notes"]))
+        tw_sectors._BOARD["payload"] = None
+        tw_sectors._BOARD["status"] = "idle"
 
 
 if __name__ == "__main__":

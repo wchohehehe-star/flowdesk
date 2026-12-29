@@ -19,6 +19,9 @@ from common import NETWORK_ERRORS, TW_TZ, USER_AGENT, fetch_json, parse_number
 
 SESSION_CACHE = Path(__file__).resolve().parent / ".cache" / "tw_sessions"
 COMPANY_CACHE = Path(__file__).resolve().parent / ".cache" / "tw_companies.json"
+SEED_DIR = Path(__file__).resolve().parent / "seed"
+SEED_COMPANIES = SEED_DIR / "tw_companies.json"
+SEED_SESSIONS = SEED_DIR / "tw_sessions"
 LISTED_MIN_UNIVERSE = 800
 OTC_MIN_UNIVERSE = 400
 COMPANY_TTL = 6 * 3600
@@ -37,7 +40,9 @@ MIS_GAP = 1.7
 MIS_RETRIES = 3
 MIS_WORKERS = 1
 COVERAGE_MIN_RATIO = 0.80
+COVERAGE_FULL_RATIO = 0.95
 COVERAGE_MIN_LISTED = 0.75
+_MIS_GAP_NOW = MIS_GAP
 _MIS_LOCK = threading.Lock()
 _MIS_LAST = 0.0
 
@@ -114,7 +119,7 @@ def load_listed(day: date) -> tuple[str, list[dict]]:
         "https://www.twse.com.tw/exchangeReport/MI_INDEX"
         f"?response=json&date={iso_compact(day)}&type=ALLBUT0999"
     )
-    payload = fetch_json(url)
+    payload = _retry_call(lambda: fetch_json(url))
     if payload.get("stat") != "OK":
         raise RuntimeError(payload.get("stat") or "上市行情尚未公布")
     table = find_quote_table(payload)
@@ -385,17 +390,21 @@ def _parse_otc_csv(text: str) -> tuple[dict[str, dict], str]:
     return found, as_of
 
 
-def _read_company_disk() -> dict | None:
-    if not COMPANY_CACHE.exists():
+def _read_company_file(path: Path) -> dict | None:
+    if not path.exists():
         return None
     try:
-        payload = json.loads(COMPANY_CACHE.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     companies = payload.get("companies") or {}
     if universe_complete(companies):
         return payload
     return None
+
+
+def _read_company_disk() -> dict | None:
+    return _read_company_file(COMPANY_CACHE) or _read_company_file(SEED_COMPANIES)
 
 
 def _write_company_disk(companies: dict[str, dict], listed_date: str, otc_date: str) -> None:
@@ -468,18 +477,41 @@ def load_companies() -> tuple[dict[str, dict], list[str]]:
     return found, notes
 
 
-def get_companies() -> tuple[dict[str, dict], list[str]]:
+def get_companies(allow_seed: bool = True) -> tuple[dict[str, dict], list[str]]:
     """Return a company universe. Incomplete lists are not kept for the long TTL."""
     global _COMPANY_MEM
     now = time.time()
     with _COMPANY_LOCK:
         if _COMPANY_MEM and now - _COMPANY_MEM[0] < COMPANY_TTL and universe_complete(_COMPANY_MEM[1]):
             return _COMPANY_MEM[1], list(_COMPANY_MEM[2])
+    if allow_seed:
+        seed = _read_company_file(COMPANY_CACHE) or _read_company_file(SEED_COMPANIES)
+        if seed:
+            notes = [
+                "公司名單先用已保存的公開資料，"
+                f"日期 {seed.get('saved_at') or seed.get('listed_date') or '未標示'}。"
+                "背景會再向證交所與櫃買更新。"
+            ]
+            companies = seed["companies"]
+            with _COMPANY_LOCK:
+                _COMPANY_MEM = (time.time(), companies, list(notes))
+            return companies, notes
     companies, notes = load_companies()
     if universe_complete(companies):
         with _COMPANY_LOCK:
             _COMPANY_MEM = (time.time(), companies, list(notes))
     return companies, notes
+
+
+def _refresh_companies_background() -> None:
+    global _COMPANY_MEM
+    try:
+        companies, notes = load_companies()
+        if universe_complete(companies):
+            with _COMPANY_LOCK:
+                _COMPANY_MEM = (time.time(), companies, list(notes))
+    except Exception as exc:
+        print(f"[companies] background refresh failed: {exc}")
 
 
 def _mis_price(item: dict) -> float:
@@ -497,7 +529,7 @@ def _pace_mis(sleeper=time.sleep) -> None:
     """Keep MIS calls under the public page's observed request rate."""
     global _MIS_LAST
     with _MIS_LOCK:
-        wait = MIS_GAP - (time.time() - _MIS_LAST)
+        wait = _MIS_GAP_NOW - (time.time() - _MIS_LAST)
         if wait > 0:
             sleeper(wait)
         _MIS_LAST = time.time()
@@ -516,11 +548,18 @@ def fetch_mis_payload(channels: list[str] | str, timeout: float = MIS_TIMEOUT, s
         MIS_URL + query,
         headers={"User-Agent": USER_AGENT, "Referer": MIS_REFERER},
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        raw = response.read()
-        status = getattr(response, "status", 200)
+    global _MIS_GAP_NOW
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            status = getattr(response, "status", 200)
+    except Exception:
+        _MIS_GAP_NOW = min(_MIS_GAP_NOW * 1.4, 6.0)
+        raise
+    _MIS_GAP_NOW = max(MIS_GAP, _MIS_GAP_NOW * 0.92)
     text = raw.decode("utf-8", "replace").strip()
     if not text:
+        _MIS_GAP_NOW = min(_MIS_GAP_NOW * 1.4, 6.0)
         raise RuntimeError(f"empty body status={status} bytes={len(raw)} size={size}")
     try:
         payload = json.loads(text)
@@ -580,6 +619,7 @@ def coverage_report(companies: dict[str, dict], quotes: dict[str, dict], failed_
         and listed_ratio >= COVERAGE_MIN_LISTED
         and otc_ratio >= 0.75
     )
+    provisional = bool(trustworthy and ratio < COVERAGE_FULL_RATIO)
     return {
         "requested": requested,
         "received": received,
@@ -597,6 +637,8 @@ def coverage_report(companies: dict[str, dict], quotes: dict[str, dict], failed_
         "failed_batches": failed_batches,
         "batch_count": batch_count,
         "trustworthy": bool(trustworthy),
+        "provisional": provisional,
+        "full_ratio": COVERAGE_FULL_RATIO,
         "min_ratio": COVERAGE_MIN_RATIO,
     }
 
@@ -802,8 +844,123 @@ def load_close_quotes(companies: dict[str, dict] | None = None) -> tuple[dict[st
     return quotes, quote_date, "收盤", notes, coverage
 
 
+def _quote_from_close(close: float, change_pct: float, value: float, high: float | None = None, low: float | None = None, open_price: float | None = None) -> dict:
+    prev = close / (1 + change_pct / 100) if change_pct != -100 else close
+    return {
+        "price": close,
+        "prev": prev if prev > 0 else close,
+        "open": open_price if open_price and open_price > 0 else None,
+        "high": high or close,
+        "low": low or close,
+        "value": value,
+    }
+
+
+def load_official_close(day: date, companies: dict[str, dict], on_listed=None) -> tuple[dict[str, dict], str, str, list[str], dict]:
+    """Official whole-market close. Listed and OTC dates are checked separately."""
+    notes = []
+    quotes: dict[str, dict] = {}
+    listed_date = ""
+    otc_date = ""
+    try:
+        listed_date, rows = load_listed(day)
+        if listed_date != day.isoformat():
+            notes.append(f"上市官方收盤日期是 {listed_date}，不是要求的 {day.isoformat()}，沒有拿來當今天的資料。")
+            listed_date = ""
+        else:
+            for row in rows:
+                quotes[row["code"]] = _quote_from_close(row["close"], row["change_pct"], row["trade_value"])
+            if on_listed:
+                on_listed(dict(quotes), listed_date, list(notes))
+    except NETWORK_ERRORS as exc:
+        notes.append(f"上市官方收盤尚未取得（{exc}）")
+    try:
+        otc_date, values, closes = load_otc_session(day)
+        if otc_date != day.isoformat():
+            notes.append(f"上櫃官方收盤日期是 {otc_date}，不是要求的 {day.isoformat()}，沒有拿來當今天的資料。")
+            otc_date = ""
+        elif listed_date and otc_date != listed_date:
+            notes.append(f"上市收盤日 {listed_date} 與上櫃收盤日 {otc_date} 不同，沒有混在一起。")
+        else:
+            prev_closes = {}
+            for prev_day in recent_days(8, day - timedelta(days=1)):
+                session = load_session(prev_day)
+                if session and session.get("closes"):
+                    prev_closes = session["closes"]
+                    break
+            for code, close in closes.items():
+                prev = prev_closes.get(code) or close
+                quotes[code] = {
+                    "price": close,
+                    "prev": prev,
+                    "open": None,
+                    "high": close,
+                    "low": close,
+                    "value": values.get(code) or 0,
+                }
+    except NETWORK_ERRORS as exc:
+        notes.append(f"上櫃官方收盤尚未取得（{exc}）")
+    if listed_date and not otc_date:
+        notes.append(f"目前顯示上市官方收盤 {listed_date}。上櫃官方收盤還沒對上同一天。")
+    elif otc_date and not listed_date:
+        notes.append(f"目前顯示上櫃官方收盤 {otc_date}。上市官方收盤還沒對上同一天。")
+    elif listed_date and otc_date:
+        notes.append(f"目前顯示 {listed_date} 上市與上櫃官方收盤。")
+    if not quotes:
+        raise RuntimeError("今日官方收盤尚未公布")
+    coverage = coverage_report(companies, quotes, failed_batches=0, batch_count=0)
+    coverage["source"] = "official_close"
+    coverage["listed_date"] = listed_date
+    coverage["otc_date"] = otc_date
+    if listed_date and otc_date and listed_date != otc_date:
+        coverage["trustworthy"] = False
+        coverage["date_mismatch"] = True
+    quote_date = listed_date or otc_date
+    return quotes, quote_date, "收盤", notes, coverage
+
+
+def missing_large_names(quotes: dict[str, dict], baseline: dict[str, float], companies: dict[str, dict], limit: int = 8) -> list[dict]:
+    ranked = sorted(baseline.items(), key=lambda item: item[1], reverse=True)
+    missing = []
+    for code, value in ranked:
+        if code in quotes or code not in companies:
+            continue
+        missing.append({
+            "code": code,
+            "name": companies[code].get("name") or code,
+            "market": companies[code].get("market"),
+            "prev_value": value,
+        })
+        if len(missing) >= limit:
+            break
+    return missing
+
+
+def _seed_session_before(before_iso: str) -> dict | None:
+    days = []
+    if SEED_SESSIONS.exists():
+        days.extend(SEED_SESSIONS.glob("*.json"))
+    if SESSION_CACHE.exists():
+        days.extend(SESSION_CACHE.glob("*.json"))
+    best = None
+    for path in days:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        day = payload.get("date") or path.stem
+        if day < before_iso and payload.get("values") and (best is None or day > best["date"]):
+            best = {"date": day, "values": payload["values"], "closes": payload.get("closes") or {}}
+    return best
+
+
 def load_baseline(before_iso: str) -> tuple[dict[str, float], str | None, list[str]]:
     """Per-stock trade value of the last session before `before_iso`."""
+    seeded = _seed_session_before(before_iso)
+    if seeded:
+        return dict(seeded["values"]), seeded["date"], [
+            f"前一交易日成交先用已保存的公開收盤資料，日期 {seeded['date']}。"
+        ]
     values: dict[str, float] = {}
     notes = []
     base_date = None
@@ -858,7 +1015,18 @@ def load_otc_session(day: date) -> tuple[str, dict[str, float], dict[str, float]
         "https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes"
         f"?date={day.year:04d}%2F{day.month:02d}%2F{day.day:02d}&response=json"
     )
-    payload = fetch_json(url, timeout=40)
+    payload = None
+    last_error = None
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        future = pool.submit(fetch_json, url, 18)
+        payload = future.result(timeout=20)
+    except Exception as exc:
+        last_error = exc
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    if payload is None:
+        raise last_error or RuntimeError("櫃買這天沒有資料")
     table = (payload.get("tables") or [{}])[0]
     fields = table.get("fields") or []
     if "代號" not in fields or "成交金額(元)" not in fields or "收盤" not in fields:
@@ -883,9 +1051,11 @@ def load_session(day: date) -> dict | None:
     """Completed session trade values and closes. Past days are cached on disk."""
     SESSION_CACHE.mkdir(parents=True, exist_ok=True)
     path = SESSION_CACHE / f"{day.isoformat()}.json"
-    if path.exists():
+    for candidate in (path, SEED_SESSIONS / f"{day.isoformat()}.json"):
+        if not candidate.exists():
+            continue
         try:
-            cached = json.loads(path.read_text(encoding="utf-8"))
+            cached = json.loads(candidate.read_text(encoding="utf-8"))
             if cached.get("values") and cached.get("date"):
                 return cached
         except (OSError, ValueError):
@@ -919,23 +1089,18 @@ def load_session(day: date) -> dict | None:
 def load_history(before_iso: str, count: int = 10) -> list[dict]:
     """Up to `count` completed sessions before `before_iso`, newest first."""
     start = date.fromisoformat(before_iso) - timedelta(days=1)
-    candidates = [day for day in recent_days(22, start) if day.weekday() < 5][:16]
+    candidates = [day for day in recent_days(22, start) if day.weekday() < 5]
     found = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        for session in pool.map(load_session, candidates):
-            if session and session["date"] < before_iso:
-                found.append(session)
-    found.sort(key=lambda item: item["date"], reverse=True)
-    unique = []
     seen = set()
-    for session in found:
-        if session["date"] in seen:
+    for day in candidates:
+        session = load_session(day)
+        if not session or session["date"] >= before_iso or session["date"] in seen:
             continue
         seen.add(session["date"])
-        unique.append(session)
-        if len(unique) >= count:
+        found.append(session)
+        if len(found) >= count:
             break
-    return unique
+    return found
 
 
 MARGIN_CACHE = Path(__file__).resolve().parent / ".cache" / "tw_margin"
