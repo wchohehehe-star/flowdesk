@@ -42,7 +42,9 @@ h3 { margin: 22px 0 6px; font-size: 16px; }
 .lede { margin: 4px 0 0; }
 .explain { font-size: 13px; margin: 8px 0; }
 
-.actions { display: flex; align-items: center; gap: 10px; }
+.actions { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
+.actions button, .logout { white-space: nowrap; }
+.top > div:first-child { min-width: 0; flex: 1 1 auto; }
 .live {
   font-size: 12px;
   color: var(--up);
@@ -334,7 +336,7 @@ td.empty { color: var(--muted); }
   .flow-name { grid-column: 1 / -1; }
   .windows input[type="range"] { width: min(220px, 62vw); }
   .watch-add { flex-direction: column; }
-  .watch-add input, .watch-add button { width: 100%; min-height: 40px; height: auto; }
+  .watch-add input, .watch-add button { flex: 0 0 auto; width: 100%; min-height: 40px; height: 40px; }
   .watch-add input { border-radius: 12px; }
   table { min-width: 560px; }
   th, td { padding: 8px 7px; font-size: 13px; }
