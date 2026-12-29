@@ -244,6 +244,24 @@ def load_otc_institutions(day: date) -> tuple[str, dict[str, dict]]:
 _INST_LOCK = threading.Lock()
 _INST_KEEP: dict[str, dict] = {}
 _INST_RETRYING: set[str] = set()
+_INST_RETRY = {"delay": 30.0, "next_at": 0.0, "day": ""}
+_INST_HOOK = None
+
+
+def set_institution_hook(hook) -> None:
+    global _INST_HOOK
+    _INST_HOOK = hook
+
+
+def kept_institutions(day_iso: str) -> dict[str, dict]:
+    with _INST_LOCK:
+        kept = _INST_KEEP.get(day_iso) or {}
+        found: dict[str, dict] = {}
+        if kept.get("listed"):
+            found.update(kept["listed"])
+        if kept.get("otc"):
+            found.update(kept["otc"])
+        return found
 
 
 def institution_status(day_iso: str) -> dict:
@@ -282,22 +300,52 @@ def _fetch_institution_market(day_iso: str, market: str) -> tuple[dict, str]:
 
 
 def retry_missing_institutions(day_iso: str) -> None:
+    if not day_iso:
+        return
     status = institution_status(day_iso)
     missing = [market for market, ok in (("listed", status["listed_ok"]), ("otc", status["otc_ok"])) if not ok]
     if not missing:
+        with _INST_LOCK:
+            _INST_RETRY["delay"] = 30.0
+            _INST_RETRY["next_at"] = 0.0
         return
+    now = time.time()
     with _INST_LOCK:
         if day_iso in _INST_RETRYING:
             return
+        if _INST_RETRY.get("day") == day_iso and now < float(_INST_RETRY.get("next_at") or 0):
+            return
+        delay = float(_INST_RETRY.get("delay") or 30.0)
+        if _INST_RETRY.get("day") != day_iso:
+            delay = 30.0
         _INST_RETRYING.add(day_iso)
+        _INST_RETRY["day"] = day_iso
+        _INST_RETRY["next_at"] = now + delay
+        _INST_RETRY["delay"] = min(delay * 2, 180.0)
 
     def _run():
+        improved = False
         try:
+            before = institution_status(day_iso)
             for market in missing:
-                _fetch_institution_market(day_iso, market)
+                flows, _note = _fetch_institution_market(day_iso, market)
+                if flows:
+                    improved = True
+            after = institution_status(day_iso)
+            if after.get("complete"):
+                with _INST_LOCK:
+                    _INST_RETRY["delay"] = 30.0
+                    _INST_RETRY["next_at"] = 0.0
+            elif improved or after.get("listed_ok") != before.get("listed_ok") or after.get("otc_ok") != before.get("otc_ok"):
+                improved = True
         finally:
             with _INST_LOCK:
                 _INST_RETRYING.discard(day_iso)
+        if improved and _INST_HOOK:
+            try:
+                _INST_HOOK(day_iso)
+            except Exception as exc:
+                print(f"[tw] institution rebuild failed: {exc}")
 
     threading.Thread(target=_run, daemon=True).start()
 
@@ -659,6 +707,7 @@ def _quote_from_mis(item: dict, companies: dict[str, dict] | None = None) -> tup
         "value": parse_number(item.get("v")) * 1000 * price,
         "name": str(item.get("n") or "").strip(),
         "ex": str(item.get("ex") or "").strip(),
+        "source": "mis",
     }
     return code, quote
 
@@ -917,6 +966,7 @@ def _quote_from_close(close: float, change_pct: float, value: float, high: float
         "high": high or close,
         "low": low or close,
         "value": value,
+        "source": "official_close",
     }
 
 
@@ -957,6 +1007,7 @@ def start_official_otc_fetch(day: date, companies: dict[str, dict], on_ready=Non
                     "high": close,
                     "low": close,
                     "value": values.get(code) or 0,
+                    "source": "official_close",
                 }
             remember_official_close(day.isoformat(), "otc", otc_quotes, "official_close")
             if on_ready:
@@ -978,7 +1029,7 @@ def load_official_close(day: date, companies: dict[str, dict], on_listed=None, o
     otc_date = ""
     kept = kept_official_close(day.isoformat())
     if kept["listed"] and kept["listed_date"] == day.isoformat():
-        quotes.update(kept["listed"])
+        quotes.update({code: dict(quote, source=quote.get("source") or "official_close") for code, quote in kept["listed"].items()})
         listed_date = kept["listed_date"]
         notes.append(f"上市官方收盤沿用已核對的 {listed_date} 資料，沒有重抓。")
         if on_listed:
@@ -1001,7 +1052,7 @@ def load_official_close(day: date, companies: dict[str, dict], on_listed=None, o
             notes.append(f"上市官方收盤尚未取得（{exc}）")
     otc_source = ""
     if kept["otc"] and kept["otc_date"] == day.isoformat() and kept.get("otc_source") == "official_close":
-        quotes.update(kept["otc"])
+        quotes.update({code: dict(quote, source="official_close") for code, quote in kept["otc"].items()})
         otc_date = kept["otc_date"]
         otc_source = "official_close"
         notes.append(f"上櫃官方收盤沿用已核對的 {otc_date} 資料，沒有重抓。")
@@ -1134,6 +1185,38 @@ def load_baseline(before_iso: str) -> tuple[dict[str, float], str | None, list[s
 
 _CLOSE_LOCK = threading.Lock()
 _CLOSE_KEEP: dict[str, dict] = {}
+_CLOSE_QUOTE_LOCK = threading.Lock()
+_CLOSE_QUOTES: dict[str, dict[str, dict]] = {}
+
+
+def _quote_is_official(quote: dict | None) -> bool:
+    return bool(quote) and quote.get("source") == "official_close"
+
+
+def kept_close_quotes(day_iso: str) -> dict[str, dict]:
+    with _CLOSE_QUOTE_LOCK:
+        kept = _CLOSE_QUOTES.get(day_iso) or {}
+        return {code: dict(quote) for code, quote in kept.items()}
+
+
+def merge_same_day_close_quotes(day_iso: str, quotes: dict[str, dict]) -> tuple[dict[str, dict], int]:
+    """Fill missing same-day closing quotes. Official quotes are never replaced by MIS."""
+    merged = {code: dict(quote) for code, quote in (quotes or {}).items()}
+    filled = 0
+    with _CLOSE_QUOTE_LOCK:
+        kept = _CLOSE_QUOTES.get(day_iso) or {}
+        for code, old in kept.items():
+            new = merged.get(code)
+            if new is None:
+                merged[code] = dict(old)
+                filled += 1
+                continue
+            if _quote_is_official(old) and not _quote_is_official(new):
+                merged[code] = dict(old)
+        _CLOSE_QUOTES.clear()
+        if day_iso:
+            _CLOSE_QUOTES[day_iso] = {code: dict(quote) for code, quote in merged.items()}
+    return merged, filled
 
 
 def kept_official_close(day_iso: str) -> dict:
@@ -1170,7 +1253,7 @@ def load_otc_mis_fallback(day_iso: str, companies: dict[str, dict]) -> dict[str,
     quotes, quote_date, _time, _notes, _coverage = load_live_quotes(subset)
     if quote_date and quote_date != day_iso:
         return {}
-    return {code: quote for code, quote in quotes.items() if companies.get(code, {}).get("ex") == "otc"}
+    return {code: dict(quote, source="mis") for code, quote in quotes.items() if companies.get(code, {}).get("ex") == "otc"}
 
 
 def load_otc_session(day: date) -> tuple[str, dict[str, float], dict[str, float]]:
