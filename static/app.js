@@ -145,9 +145,16 @@ function heat(value, scale) {
   return value >= 0 ? `rgba(196, 44, 44, ${alpha})` : `rgba(30, 128, 80, ${alpha})`;
 }
 
+function shown(value, fallback = "—") {
+  if (value == null || value === "" || Number.isNaN(value)) return fallback;
+  const text = String(value);
+  if (text === "undefined" || text === "null" || text === "NaN") return fallback;
+  return text;
+}
+
 function stat(label, value, className) {
   const card = el("div", "stat");
-  card.append(el("span", "", label), el("strong", className || "", value));
+  card.append(el("span", "", label), el("strong", className || "", shown(value)));
   return card;
 }
 
@@ -310,10 +317,13 @@ function renderPosition(target, position) {
 
 function renderTemp(target, temp) {
   target.replaceChildren();
-  if (!temp) return;
+  if (!temp || temp.score == null || temp.label == null) {
+    target.append(el("div", "muted", "大盤溫度還在計算。"));
+    return;
+  }
   const head = el("div", "temp-head");
-  const title = el("strong", "", `大盤溫度：${temp.label}`);
-  const score = el("span", `temp-score ${temp.score >= 55 ? "up" : temp.score < 45 ? "down" : ""}`, `${temp.score} / 100`);
+  const title = el("strong", "", `大盤溫度：${shown(temp.label)}`);
+  const score = el("span", `temp-score ${temp.score >= 55 ? "up" : temp.score < 45 ? "down" : ""}`, `${shown(temp.score)} / 100`);
   head.append(title, score);
   const track = el("div", "temp-track");
   const dot = el("div", "temp-dot");
@@ -738,6 +748,8 @@ function renderTw() {
     ? `${session}。缺上櫃資料，族群排行暫不可用。`
     : data.coverage && data.coverage.listed_missing
     ? `${session}。缺上市資料，族群排行暫不可用。`
+    : data.status === "preliminary" || data.status === "loading"
+    ? `${session}。行情已到，族群排名還在計算。`
     : data.rankings_valid === false
     ? `${session}。行情覆蓋不足，族群排名先不顯示。`
     : data.has_baseline || days > 1
@@ -770,6 +782,9 @@ function renderTw() {
     coverageBox.hidden = false;
     const progress = data.progress || {};
     coverageBox.textContent = `正在讀取全市場資料。上市 ${progress.listed_received || 0} / ${progress.listed_expected || "?"}，上櫃 ${progress.otc_received || 0} / ${progress.otc_expected || "?"}。`;
+  } else if (data.status === "preliminary" || (data.status === "loading" && data.quote_date)) {
+    coverageBox.hidden = false;
+    coverageBox.textContent = `行情已讀到 ${coverage.received ?? "?"} / ${coverage.requested ?? "?"} 檔，族群排名還在計算。這不是覆蓋不足。`;
   } else if (!rankingsValid) {
     coverageBox.hidden = false;
     if (coverage.otc_missing) {
@@ -795,7 +810,7 @@ function renderTw() {
     const missing = (data.missing_large || []).map((row) => `${row.name} ${row.code}`).join("、");
     coverageBox.textContent = `行情覆蓋 ${pct}，低於 95%。族群排行先標成暫定，不是完整全市場結果。` +
       (missing ? `前一交易日成交較大、這次沒讀到的股票：${missing}。` : "");
-  } else if (data.stale) {
+  } else if (data.stale || data.refreshing) {
     coverageBox.hidden = false;
     coverageBox.textContent = `先顯示上次資料（${data.stale_generated_at || data.generated_at}），新資料讀取中。這不是此刻的即時結果。`;
   } else {
@@ -805,9 +820,9 @@ function renderTw() {
   $("#tw-stats").replaceChildren(
     stat("行情", session),
     stat("全市場成交（估）", rankingsValid ? money(data.total_value) : "覆蓋不足"),
-    stat("上漲 / 下跌家數", rankingsValid ? `${data.up} / ${data.down}` : "覆蓋不足"),
+    stat("上漲 / 下跌家數", data.up == null || data.down == null ? "計算中" : `${data.up} / ${data.down}`),
     stat("行情覆蓋", coverage.requested ? `${coverage.received} / ${coverage.requested} 檔（${((coverage.ratio || 0) * 100).toFixed(1)}%）` : "讀取中"),
-    stat("法人資料", data.has_institutions ? "已併入" : data.live ? "收盤後公布" : "尚未公布")
+    stat("法人資料", data.has_institutions ? "已併入" : data.has_institutions == null ? "計算中" : data.live ? "收盤後公布" : "尚未公布")
   );
 
   const sectors = rankingsValid ? (useThemes ? themes : data.sectors) : [];
@@ -1449,15 +1464,24 @@ async function load(view, quiet = false) {
     const response = await fetch(ENDPOINTS[view], { cache: "no-store" });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || "讀取失敗");
+    const previous = state.data[view];
+    if (view === "tw" && previous && previous.quote_date && !payload.quote_date) {
+      payload = {
+        ...previous,
+        stale: true,
+        stale_generated_at: previous.generated_at,
+        notes: [`先顯示上次資料（${previous.generated_at}），新資料讀取中。這不是此刻的即時結果。`, ...(previous.notes || [])],
+      };
+    }
     state.data[view] = payload;
     state.stale[view] = Boolean(payload.stale);
-    saveSnapshot(view, payload);
+    if (payload.quote_date || view !== "tw") saveSnapshot(view, payload);
     if (view === state.view) {
       RENDERERS[view]();
       $("#status").textContent = payload.stale
         ? `先顯示上次資料（${payload.stale_generated_at || payload.generated_at}），新資料讀取中。`
         : `更新時間 ${payload.generated_at}`;
-      if (payload.stale || payload.status === "loading") {
+      if (payload.stale || payload.status === "loading" || payload.status === "preliminary" || payload.refreshing) {
         setTimeout(() => {
           if (state.view === view) load(view, true);
         }, 2500);

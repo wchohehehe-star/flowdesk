@@ -144,6 +144,7 @@ class StaleSectorDisclosureTests(unittest.TestCase):
             "rankings_valid": True,
             "notes": [],
             "sectors": [{"name": "x"}],
+            "status": "ready",
             "total_value": 1,
         }
         with patch.object(tw_sectors, "_start_refresh", return_value=True), patch.object(

@@ -693,36 +693,46 @@ def build_tw_sectors() -> dict:
         notes.append(f"主題分類暫時讀不到，先看官方產業（{exc}）")
     themes = build_groups(theme_groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
     sectors = build_groups(groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
-    with _BOARD_LOCK:
-        current = _BOARD.get("payload")
-        if not (current and current.get("status") == "ready" and current.get("sectors") and _coverage_received(current) > (coverage.get("received") or 0)):
-            _BOARD["payload"] = {
-                "market": "tw",
-                "status": "ready",
-                "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-                "quote_date": quote_date,
-                "quote_time": quote_time,
-                "live": False,
-                "rankings_valid": rankings_valid,
-                "rankings_provisional": rankings_provisional,
-                "coverage": coverage,
-                "data_source": coverage.get("source") or ("official_close" if quote_time == "收盤" else "mis"),
-                "total_value": total_value,
-                "notes": notes + ["族群排行已可看，大盤與期貨資料還在補。"],
-                "sectors": sectors,
-                "themes": themes,
-                "history_days": len(windows),
-                "history_dates": [window["date"] for window in windows],
-            }
-            _BOARD["status"] = "ready"
-
     all_stocks = list(stocks_by_code.values())
     up_count = sum(1 for s in all_stocks if s["change_pct"] > 0)
     down_count = sum(1 for s in all_stocks if s["change_pct"] < 0)
     avg_pressure = (sum(s["value"] * s["pressure"] for s in all_stocks) / total_value) if total_value else 0.0
     inflow_n = sum(1 for s in sectors if s["signal"] == "inflow")
     outflow_n = sum(1 for s in sectors if s["signal"] == "outflow")
-    return {
+    temperature = market_temperature(up_count, down_count, avg_pressure, inflow_n, outflow_n)
+    preliminary = complete_board({
+        "market": "tw",
+        "status": "preliminary",
+        "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "quote_date": quote_date,
+        "quote_time": quote_time,
+        "live": live,
+        "base_date": base_date,
+        "has_baseline": has_baseline,
+        "has_institutions": bool(institutions),
+        "rankings_valid": rankings_valid,
+        "rankings_provisional": rankings_provisional,
+        "coverage": coverage,
+        "data_source": coverage.get("source") or ("official_close" if quote_time == "收盤" else "mis"),
+        "total_value": total_value,
+        "up": up_count,
+        "down": down_count,
+        "temperature": temperature,
+        "notes": notes + ["族群排行已可看，大盤與期貨資料還在補。"],
+        "sectors": sectors,
+        "themes": themes,
+        "history_days": len(windows),
+        "history_dates": [window["date"] for window in windows],
+        "futures": None,
+        "session_view": None,
+        "position": None,
+    })
+    with _BOARD_LOCK:
+        current = _BOARD.get("payload")
+        if not (current and current.get("sectors") and _coverage_received(current) > (coverage.get("received") or 0)):
+            _BOARD["payload"] = preliminary
+            _BOARD["status"] = "preliminary"
+    return complete_board({
         "market": "tw",
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "quote_date": quote_date,
@@ -741,7 +751,7 @@ def build_tw_sectors() -> dict:
         "missing_large": missing_large_names(quotes, baseline, companies),
         "status": "ready",
         "data_source": coverage.get("source") or ("official_close" if quote_time == "收盤" else "mis"),
-        "temperature": market_temperature(up_count, down_count, avg_pressure, inflow_n, outflow_n),
+        "temperature": temperature,
         "futures": _call_with_timeout(lambda: _futures_or_note(notes), 8, None),
         "session_view": _call_with_timeout(lambda: build_session_view(quotes, notes), 8, None),
         "position": _call_with_timeout(lambda: _position_or_note(notes, _live_index()), 8, None),
@@ -751,7 +761,7 @@ def build_tw_sectors() -> dict:
         "theme_as_of": theme_as_of,
         "history_days": len(windows),
         "history_dates": [window["date"] for window in windows],
-    }
+    })
 
 
 def _read_sector_snapshot() -> dict | None:
@@ -770,6 +780,51 @@ def _coverage_received(payload: dict | None) -> int:
     if not payload:
         return 0
     return int((payload.get("coverage") or {}).get("received") or 0)
+
+
+BOARD_KEYS = (
+    "market", "status", "generated_at", "quote_date", "quote_time", "live", "base_date",
+    "has_baseline", "has_institutions", "rankings_valid", "rankings_provisional", "coverage",
+    "data_source", "total_value", "up", "down", "temperature", "futures", "session_view",
+    "position", "notes", "sectors", "themes", "history_days", "history_dates", "theme_as_of",
+    "missing_large", "error",
+)
+
+
+def complete_board(payload: dict) -> dict:
+    filled = dict(payload)
+    for key in BOARD_KEYS:
+        filled.setdefault(key, None)
+    if filled.get("notes") is None:
+        filled["notes"] = []
+    if filled.get("sectors") is None:
+        filled["sectors"] = []
+    if filled.get("themes") is None:
+        filled["themes"] = []
+    if filled.get("history_dates") is None:
+        filled["history_dates"] = []
+    if filled.get("coverage") is None:
+        filled["coverage"] = {}
+    return filled
+
+
+def _board_richness(payload: dict | None) -> int:
+    if not payload:
+        return 0
+    score = 0
+    if payload.get("sectors"):
+        score += 1
+    if payload.get("up") is not None and payload.get("down") is not None:
+        score += 2
+    if payload.get("temperature"):
+        score += 2
+    if payload.get("has_baseline") is not None:
+        score += 1
+    if payload.get("status") == "ready":
+        score += 2
+    if payload.get("futures") or payload.get("position"):
+        score += 1
+    return score
 
 
 def choose_snapshot(current: dict | None, incoming: dict | None) -> dict | None:
@@ -791,6 +846,8 @@ def choose_snapshot(current: dict | None, incoming: dict | None) -> dict | None:
     incoming_official = (incoming.get("coverage") or {}).get("otc_source") == "official_close"
     current_fallback = (current.get("coverage") or {}).get("otc_source") == "mis_fallback"
     if incoming_official and current_fallback and incoming.get("rankings_valid"):
+        return incoming
+    if _coverage_received(incoming) == _coverage_received(current) and _board_richness(incoming) > _board_richness(current):
         return incoming
     if _coverage_received(incoming) < _coverage_received(current):
         kept = dict(current)
@@ -881,7 +938,7 @@ def _refresh_sectors_background() -> None:
         payload = build_tw_sectors()
         with _BOARD_LOCK:
             current = _BOARD.get("payload")
-        chosen = choose_snapshot(current if current and current.get("sectors") else None, payload) or payload
+        chosen = complete_board(choose_snapshot(current if current and current.get("sectors") else None, payload) or payload)
         CACHE._items["tw:sectors"] = (__import__("time").time(), chosen)
         _write_sector_snapshot(chosen)
         with _BOARD_LOCK:
@@ -963,8 +1020,10 @@ def get_tw_sectors() -> dict:
         error = _BOARD.get("error") or ""
     if current and current.get("quote_date") and current.get("sectors"):
         age_ok = CACHE._fresh("tw:sectors", LIVE_TTL)
-        if age_ok and status == "ready":
-            return current
+        if age_ok and status == "ready" and current.get("status") == "ready":
+            return complete_board(current)
+        if current.get("status") != "ready":
+            return complete_board(current)
         _start_refresh()
         kept = dict(current)
         kept["refreshing"] = True
@@ -972,7 +1031,7 @@ def get_tw_sectors() -> dict:
         notes = list(kept.get("notes") or [])
         notes.insert(0, f"仍顯示 {kept.get('generated_at')} 的資料，背景正在更新。這不是比較新的行情。")
         kept["notes"] = notes
-        return kept
+        return complete_board(kept)
     if status == "error" and error and not current:
         return loading_payload(error)
     _start_refresh()
@@ -982,4 +1041,4 @@ def get_tw_sectors() -> dict:
         return partial
     if status == "error" and error:
         return loading_payload(error)
-    return loading_payload()
+    return complete_board(loading_payload())
