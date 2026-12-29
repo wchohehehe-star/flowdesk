@@ -1630,7 +1630,12 @@ async function load(view, quiet = false) {
 function show(view) {
   state.view = view;
   for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.view === view);
-  for (const name of ["home", "tw", "us", "screen", "brokers", "watch"]) $(`#view-${name}`).hidden = name !== view;
+  for (const name of ["home", "tw", "us", "screen", "brokers", "hold", "watch"]) $(`#view-${name}`).hidden = name !== view;
+  if (view === "hold") {
+    if (window.FlowdeskHold) window.FlowdeskHold.show();
+    renderLive();
+    return;
+  }
   if (view === "brokers") {
     if (state.data.brokersMonitor) {
       renderBrokerMonitor(state.data.brokersMonitor);
@@ -1750,6 +1755,10 @@ for (const chip of document.querySelectorAll(".subtabs .chip")) {
   });
 }
 $("#refresh").addEventListener("click", () => {
+  if (state.view === "hold") {
+    if (window.FlowdeskHold) window.FlowdeskHold.reload();
+    return;
+  }
   if (state.view === "brokers") loadBrokerMonitor();
   else if (state.view === "watch") {
     renderWatch();

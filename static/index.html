@@ -30,6 +30,7 @@
     <button type="button" class="tab" data-view="us">美股族群</button>
     <button type="button" class="tab" data-view="screen">台股法人名單</button>
     <button type="button" class="tab" data-view="brokers">分點觀察</button>
+    <button type="button" class="tab" data-view="hold">中長期選股</button>
     <button type="button" class="tab" data-view="watch">★ 自選股</button>
   </nav>
 
@@ -133,6 +134,23 @@
       <div id="broker-table"></div>
     </section>
 
+    <section id="view-hold" class="view" hidden>
+      <p class="explain" id="hold-intro">這是美股第一版，用來分開「已經能賺錢的生意」和「還沒證明能賺錢」的公司。名單只供進一步查核，不是買進訊號，也不預測報酬。台股下一步再做。</p>
+      <p class="explain" id="hold-universe"></p>
+      <p class="explain" id="hold-test"></p>
+      <div class="watch-add">
+        <input id="hold-input" type="text" placeholder="查一檔美股代號（例：PLTR）" autocomplete="off">
+        <button id="hold-lookup-btn" type="button">查單檔</button>
+      </div>
+      <div class="subtabs" id="hold-lists">
+        <button type="button" class="chip active" data-list="pass">符合條件</button>
+        <button type="button" class="chip" data-list="near">快符合</button>
+        <button type="button" class="chip" data-list="risk">高風險</button>
+      </div>
+      <div id="hold-table"></div>
+      <div class="detail" id="hold-detail" hidden></div>
+    </section>
+
     <section id="view-watch" class="view" hidden>
       <div class="watch-add">
         <input id="watch-input" type="text" placeholder="輸入代號加入自選（例：2330 或 NVDA）" autocomplete="off">
@@ -158,5 +176,6 @@
     </div>
   </div>
   <script src="/app.js"></script>
+  <script src="/hold.js"></script>
 </body>
 </html>

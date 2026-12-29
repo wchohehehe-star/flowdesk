@@ -33,6 +33,7 @@ from tw_brokers import (
     public_broker_report,
     public_broker_scan,
 )
+from hold_screen import get_hold_board, lookup_ticker
 from tw_screen import get_report
 from tw_sectors import get_tw_sectors
 from us_sectors import get_us_sectors
@@ -303,6 +304,22 @@ class Handler(BaseHTTPRequestHandler):
             error = (query.get("error") or [""])[0] == "1"
             next_url = safe_next((query.get("next") or ["/"])[0])
             self.send_body(200, login_page(error, next_url), "text/html; charset=utf-8")
+            return
+        if path == "/api/hold":
+            try:
+                self.send_json(200, get_hold_board())
+            except Exception:
+                self.send_json(502, {"error": "中長期選股資料讀不到"})
+            return
+        if path == "/api/hold/lookup":
+            query = urllib.parse.parse_qs(parsed.query)
+            ticker = (query.get("ticker") or [""])[0]
+            try:
+                self.send_json(200, lookup_ticker(ticker))
+            except ValueError as exc:
+                self.send_json(400, {"error": str(exc)})
+            except Exception:
+                self.send_json(502, {"error": "這檔股票暫時查不到"})
             return
         if path == "/api/tw/chart":
             query = urllib.parse.parse_qs(parsed.query)

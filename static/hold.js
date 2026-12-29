@@ -1,0 +1,143 @@
+(function () {
+  const $ = (selector) => document.querySelector(selector);
+  const state = { data: null, list: "pass", loading: false };
+
+  function moneyYi(value) {
+    if (value == null || !Number.isFinite(Number(value))) return "—";
+    return `${(Number(value) / 1e8).toFixed(1)} 億美元`;
+  }
+
+  function pct(value) {
+    if (value == null || !Number.isFinite(Number(value))) return "—";
+    return `${(Number(value) * 100).toFixed(1)}%`;
+  }
+
+  function statusText(status) {
+    return { pass: "通過", fail: "未通過", nodata: "沒有資料", na: "不適用" }[status] || status;
+  }
+
+  function render() {
+    const data = state.data;
+    if (!data) return;
+    $("#hold-universe").textContent = data.universe
+      ? `${data.universe.label || ""}。目前流動範圍 ${data.universe.count || 0} 檔。`
+      : (data.error || "");
+    const test = data.test || {};
+    $("#hold-test").textContent = test.verdict
+      ? `歷史測試：${test.verdict}`
+      : "歷史測試結果會寫在這裡。這不是報酬預測。";
+    const rows = ((data.lists || {})[state.list]) || [];
+    const wrap = $("#hold-table");
+    wrap.replaceChildren();
+    if (!rows.length) {
+      wrap.append(Object.assign(document.createElement("p"), { className: "muted", textContent: data.error || "這個名單目前是空的。" }));
+      return;
+    }
+    for (const row of rows) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "hold-row";
+      const title = document.createElement("strong");
+      title.textContent = `${row.ticker || ""} ${row.name || ""}`;
+      const nums = document.createElement("span");
+      nums.className = "muted";
+      nums.textContent = `營收 ${moneyYi(row.revenue_ttm)} · 年增 ${pct(row.revenue_yoy)} · 營業現金流 ${moneyYi(row.ocf_ttm)} · 自由現金流 ${moneyYi(row.fcf_ttm)}`;
+      const sentence = document.createElement("span");
+      sentence.textContent = row.sentence || "";
+      button.append(title, nums, sentence);
+      button.addEventListener("click", () => openDetail(row.ticker));
+      wrap.append(button);
+    }
+  }
+
+  function renderDetail(company) {
+    const box = $("#hold-detail");
+    box.hidden = false;
+    box.replaceChildren();
+    const head = document.createElement("h2");
+    head.textContent = `${company.ticker || ""} ${company.name || ""}`;
+    const sentence = document.createElement("p");
+    sentence.textContent = company.sentence || "";
+    const meta = document.createElement("p");
+    meta.className = "muted";
+    meta.textContent = `財報期間 ${company.period || "未標示"}，申報日 ${company.filed || "未標示"}，股價日 ${company.price_date || "未標示"}。`;
+    box.append(head, sentence, meta);
+    for (const check of company.checks || []) {
+      const line = document.createElement("p");
+      line.textContent = `${check.label}：${statusText(check.status)}。${check.detail || ""} 期間 ${check.period || "未標示"}。`;
+      box.append(line);
+    }
+    const sources = document.createElement("p");
+    sources.className = "muted";
+    sources.textContent = "資料來源：";
+    for (const source of company.sources || []) {
+      const link = document.createElement("a");
+      link.href = source.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = source.label || "來源";
+      sources.append(link, document.createTextNode(" "));
+    }
+    box.append(sources);
+    box.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  async function openDetail(ticker) {
+    $("#status").textContent = `讀取 ${ticker} 的檢查。`;
+    try {
+      const response = await fetch(`/api/hold/lookup?ticker=${encodeURIComponent(ticker)}`, { cache: "no-store" });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || "讀取失敗");
+      renderDetail(payload);
+      $("#status").textContent = `${ticker} 的檢查已列出。`;
+    } catch (error) {
+      $("#status").textContent = `讀取失敗：${error.message}`;
+    }
+  }
+
+  async function load(force) {
+    if (state.loading) return;
+    if (state.data && !force) {
+      render();
+      return;
+    }
+    state.loading = true;
+    $("#status").textContent = "中長期選股讀取中。";
+    try {
+      const response = await fetch("/api/hold", { cache: "no-store" });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || "讀取失敗");
+      state.data = payload;
+      render();
+      $("#headline").textContent = "中長期選股";
+      $("#status").textContent = payload.generated_at ? `更新時間 ${payload.generated_at}` : (payload.error || "");
+    } catch (error) {
+      $("#status").textContent = `讀取失敗：${error.message}`;
+    } finally {
+      state.loading = false;
+    }
+  }
+
+  async function lookupFromInput() {
+    const ticker = ($("#hold-input").value || "").trim();
+    if (!ticker) return;
+    await openDetail(ticker);
+  }
+
+  window.FlowdeskHold = {
+    show() { load(false); },
+    reload() { load(true); },
+  };
+
+  for (const chip of document.querySelectorAll("#hold-lists .chip")) {
+    chip.addEventListener("click", () => {
+      state.list = chip.dataset.list;
+      for (const other of document.querySelectorAll("#hold-lists .chip")) other.classList.toggle("active", other === chip);
+      render();
+    });
+  }
+  $("#hold-lookup-btn").addEventListener("click", lookupFromInput);
+  $("#hold-input").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") lookupFromInput();
+  });
+})();
