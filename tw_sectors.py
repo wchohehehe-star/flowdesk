@@ -1367,6 +1367,10 @@ def choose_snapshot(current: dict | None, incoming: dict | None) -> dict | None:
         return current
     if _coverage_received(incoming) == _coverage_received(current) and _board_richness(incoming) > _board_richness(current):
         return incoming
+    if current.get("has_institutions") and not incoming.get("has_institutions"):
+        return current
+    if (current.get("coverage") or {}).get("trustworthy") and not (incoming.get("coverage") or {}).get("trustworthy"):
+        return current
     if _coverage_received(incoming) < _coverage_received(current):
         kept = dict(current)
         notes = [
@@ -1664,6 +1668,24 @@ def _after_close_complete(payload: dict | None) -> bool:
     coverage = payload.get("coverage") or {}
     quotes_ok = bool(coverage.get("trustworthy")) and (coverage.get("otc_source") in {"official_close", "mis_fallback", None} or coverage.get("received"))
     return bool(payload.get("has_institutions") and quotes_ok and payload.get("quote_time") == "收盤")
+
+
+def adopt_published_snapshot(payload: dict) -> dict:
+    """Show a validated published board immediately and refresh in the background."""
+    from board_snapshot import prepare_snapshot_board
+
+    today = datetime.now(TW_TZ).date().isoformat()
+    board = complete_board(prepare_snapshot_board(payload, today, not _after_close_now()))
+    if _section_ready(board.get("position")):
+        _remember_position(board.get("quote_date") or "", board.get("position"), board.get("generated_at") or "")
+    with _BOARD_LOCK:
+        _BOARD["payload"] = board
+        _BOARD["status"] = "ready"
+        _BOARD["error"] = ""
+        _BOARD["updated_at"] = board.get("generated_at")
+    CACHE._items["tw:sectors"] = (__import__("time").time(), board)
+    _start_refresh()
+    return board
 
 
 def get_tw_sectors() -> dict:

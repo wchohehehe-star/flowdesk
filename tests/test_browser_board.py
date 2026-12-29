@@ -124,6 +124,7 @@ class BrowserBoardTextTests(unittest.TestCase):
         for name, payload in STATES.items():
             text = self.helper.evaluate(
                 "state.data.tw = " + __import__("json").dumps(payload, ensure_ascii=False) + ";"
+                "show('tw');"
                 "renderTw();"
                 "document.querySelector('#view-tw').innerText + ' ' + document.querySelector('#headline').innerText;"
             )

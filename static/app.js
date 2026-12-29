@@ -49,7 +49,7 @@ function twBadgeLabel(sector, data) {
 }
 
 const state = {
-  view: "tw",
+  view: "home",
   data: {},
   loading: {},
   selected: { tw: null, us: null },
@@ -318,8 +318,14 @@ function renderPosition(target, position) {
   target.replaceChildren();
   target.hidden = false;
   const head = el("div", "temp-head");
-  if (!position || position.status === "loading" || position.status === "error") {
-    const level = (position && position.level) || "暫時讀不到";
+  if (!position || position.status === "loading") {
+    const level = (position && position.level) || "讀取中";
+    head.append(el("strong", "", `持股水位：${level}`));
+    target.append(head, el("div", "", (position && position.reason) || "持股水位讀取中。"));
+    return;
+  }
+  if (position.status === "error") {
+    const level = position.level || "暫時讀不到";
     head.append(el("strong", "", `持股水位：${level}`));
     target.append(head, el("div", "", (position && position.reason) || "持股水位暫時讀不到。"));
     return;
@@ -738,11 +744,127 @@ function renderSpark(path, todayShare, quoteDate) {
 }
 
 function institutionLabel(data) {
+  if (!data || data.status === "loading" || data.status === "preliminary" || data.has_institutions == null) return "讀取中";
   const missing = [];
   if (data.institutions_listed === false) missing.push("上市");
   if (data.institutions_otc === false) missing.push("上櫃");
-  if (missing.length) return `缺${missing.join("、")}`;
+  if (missing.length) return `資料不完整，缺${missing.join("、")}`;
+  if (data.live) return "收盤後公布";
   return "尚未公布";
+}
+
+function snapshotBanner(data) {
+  if (!data || !data.from_snapshot) return "";
+  const stamp = `快照資料日 ${data.snapshot_quote_date || data.quote_date}，產生時間 ${data.snapshot_generated_at || data.generated_at}`;
+  if (data.live) return `${stamp}。這不是盤中即時行情。`;
+  if (data.snapshot_stale) return `${stamp}。這不是此刻的即時結果，背景正在更新。`;
+  return stamp;
+}
+
+function sectorInstText(sector, data) {
+  if (!data || data.has_institutions == null || data.status === "loading" || data.status === "preliminary") return "讀取中";
+  if (!data.has_institutions || sector.inst_value == null) return "資料不完整";
+  return money(sector.inst_value);
+}
+
+function renderHome() {
+  const data = state.data.tw;
+  const market = $("#home-market");
+  const strong = $("#home-strong");
+  const weak = $("#home-weak");
+  const watch = $("#home-watch");
+  const banner = $("#home-banner");
+  if (!data) {
+    market.replaceChildren(el("h2", "", "大盤水位"), el("p", "", "讀取中。"));
+    strong.replaceChildren(el("h2", "", "今天最強族群"), el("p", "", "讀取中。"));
+    weak.replaceChildren(el("h2", "", "今天最弱族群"), el("p", "", "讀取中。"));
+    watch.replaceChildren(el("h2", "", "我的觀察名單"), el("p", "", "讀取中。"));
+    return;
+  }
+  const warning = snapshotBanner(data);
+  const stillReading = data.status === "loading" || data.status === "preliminary" || !data.quote_date;
+  banner.classList.toggle("snapshot-banner", Boolean(warning) && !stillReading && data.rankings_valid !== false);
+  if (stillReading) {
+    banner.hidden = false;
+    banner.textContent = "全市場資料讀取中。完成前不會把還沒到的數字寫成讀不到。";
+  } else {
+    banner.hidden = !warning && data.rankings_valid !== false;
+    banner.textContent = warning || (data.rankings_valid === false ? "行情覆蓋不足，下面的數字先不要當成全市場結果。" : "");
+    if (data.coverage && (data.coverage.listed_missing || data.coverage.otc_missing || data.rankings_provisional)) {
+      banner.hidden = false;
+      banner.classList.remove("snapshot-banner");
+    }
+  }
+  market.replaceChildren();
+  market.append(el("h2", "", "大盤水位"));
+  const position = data.position;
+  if (!position || position.status === "loading" || data.sections_pending) {
+    market.append(el("p", "home-level", "讀取中"));
+    market.append(el("p", "", "持股水位讀取中。"));
+  } else if (!position.level || position.status === "error") {
+    market.append(el("p", "home-level", "暫時讀不到"));
+    market.append(el("p", "", position.reason || "持股水位暫時讀不到。"));
+  } else {
+    market.append(el("p", "home-level", position.level || "讀取中"));
+    market.append(el("p", "", position.reason || ""));
+    market.append(el("p", "muted", `資料日 ${position.data_date || data.quote_date || "未標示"}`));
+  }
+  const temp = data.temperature;
+  market.append(el("p", "", temp && temp.label ? `大盤溫度 ${temp.label} ${temp.score}` : "大盤溫度讀取中"));
+  market.append(el("p", "", data.up == null || data.down == null ? "上漲下跌家數讀取中" : `上漲 ${data.up} 家，下跌 ${data.down} 家`));
+  if (!data.has_institutions) market.append(el("p", "coverage-inline", `法人${institutionLabel(data)}`));
+
+  const sectors = data.rankings_valid === false ? [] : [...(data.sectors || [])];
+  const ranked = sectors.slice().sort((a, b) => (twDelta(b, data) ?? b.change_pct) - (twDelta(a, data) ?? a.change_pct));
+  const fill = (target, title, rows) => {
+    target.replaceChildren(el("h2", "", title));
+    if (!data.quote_date || data.status === "loading" || data.status === "preliminary") {
+      target.append(el("p", "", "讀取中。"));
+      return;
+    }
+    if (!rows.length) {
+      target.append(el("p", "", data.rankings_valid === false ? "行情覆蓋不足，排行先不顯示。" : "讀取中。"));
+      return;
+    }
+    for (const sector of rows) {
+      const button = el("button", "home-row");
+      button.type = "button";
+      const delta = twDelta(sector, data);
+      button.append(el("strong", "", sector.name));
+      button.append(el("span", delta > 0 ? "up" : delta < 0 ? "down" : "", delta == null ? "比重讀取中" : `比重 ${signed(delta, 2)} 點`));
+      const change = twReturn(sector, data);
+      button.append(el("span", change > 0 ? "up" : change < 0 ? "down" : "", `漲跌 ${signed(change, 2, "%")}`));
+      button.append(el("span", "", `三大法人 ${sectorInstText(sector, data)}`));
+      button.addEventListener("click", () => {
+        state.selected.tw = sector.name;
+        state.twGroup = "industry";
+        show("tw");
+      });
+      target.append(button);
+    }
+  };
+  fill(strong, "今天最強族群", ranked.slice(0, 3));
+  fill(weak, "今天最弱族群", ranked.slice(-3).reverse());
+
+  const list = getWatchlist();
+  watch.replaceChildren(el("h2", "", "我的觀察名單"));
+  if (!list.length) {
+    watch.append(el("p", "", "還沒有觀察名單。到台股族群或自選股頁，點股票旁邊的 ☆ 就能加入。"));
+  } else {
+    for (const code of list.slice(0, 8)) {
+      const hit = findWatchedStock(code);
+      const row = el("div", "home-row");
+      row.append(el("strong", "", `${hit.name} ${hit.code}`));
+      row.append(el("span", "", hit.price));
+      row.append(el("span", hit.change > 0 ? "up" : hit.change < 0 ? "down" : "", hit.change == null ? "—" : signed(hit.change, 2, "%")));
+      row.append(el("span", "", hit.extra));
+      watch.append(row);
+    }
+  }
+  const stamp = data.snapshot_generated_at || data.generated_at || "";
+  $("#headline").textContent = data.quote_date
+    ? `資料日 ${data.snapshot_quote_date || data.quote_date} ${data.quote_time === "收盤" ? "收盤" : data.quote_time || ""}，產生時間 ${stamp}`.trim()
+    : "讀取中。";
 }
 
 function renderTw() {
@@ -899,7 +1021,11 @@ function renderTw() {
 
   const selected = sectors.find((s) => s.name === key) || sectors.find((s) => twSignal(s, data) === "inflow") || sectors[0];
   renderTwDetail(selected, data);
-  renderNotes($("#tw-notes"), data.notes);
+  const notes = data.notes || [];
+  const warnings = notes.filter((note) => /覆蓋|缺|暫定|偏舊|不完整|失敗|讀取中|不是/.test(String(note)));
+  const details = notes.filter((note) => !warnings.includes(note));
+  renderNotes($("#tw-warnings"), warnings);
+  renderNotes($("#tw-notes"), details);
 }
 
 function renderTwDetail(sector, data) {
@@ -1169,7 +1295,7 @@ function renderScreen() {
   $("#headline").textContent = `${data.headline} 行情日 ${data.quote_date}。法人資料收盤後才公布，隔日開盤可能已經變動。`;
   $("#screen-stats").replaceChildren(
     stat("行情日", data.quote_date),
-    stat("法人資料", data.inst_date || "尚未公布"),
+    stat("法人資料", data.inst_date || (data.status === "loading" ? "讀取中" : "尚未公布")),
     stat("候選名單", `${data.market.suitable_count} 檔`),
     stat("上市成交金額", money(data.market.listed_value))
   );
@@ -1419,7 +1545,7 @@ function findWatchedStock(code) {
           group: `${sector.name}（${SIGNAL_LABEL[sector.signal]}）`,
           price: hit.price.toLocaleString("zh-Hant"),
           change: hit.change_pct,
-          extra: `成交 ${money(hit.value)}${hit.inst_streak >= 2 ? ` · 連買 ${hit.inst_streak} 天` : ""}`,
+          extra: `三大法人 ${hit.inst_value == null ? "資料不完整" : money(hit.inst_value)} · ${sector.name} ${SIGNAL_LABEL[sector.signal] || "持平"}`,
         };
       }
     }
@@ -1468,7 +1594,7 @@ function renderWatch() {
 
 /* Loading and navigation */
 
-const RENDERERS = { tw: renderTw, us: renderUs, screen: renderScreen, watch: renderWatch };
+const RENDERERS = { home: renderHome, tw: renderTw, us: renderUs, screen: renderScreen, watch: renderWatch };
 
 function renderLive() {
   const data = state.data[state.view];
@@ -1492,11 +1618,11 @@ async function load(view, quiet = false) {
           : "第一次讀取全市場資料，大約要 15 到 40 秒。";
   }
   try {
-    const response = await fetch(ENDPOINTS[view], { cache: "no-store" });
+    const response = await fetch(view === "home" ? ENDPOINTS.tw : ENDPOINTS[view], { cache: "no-store" });
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || "讀取失敗");
     const previous = state.data[view];
-    if (view === "tw" && previous && previous.quote_date && !payload.quote_date) {
+    if ((view === "tw" || view === "home") && previous && previous.quote_date && !payload.quote_date) {
       payload = {
         ...previous,
         stale: true,
@@ -1505,8 +1631,12 @@ async function load(view, quiet = false) {
       };
     }
     state.data[view] = payload;
+    if (view === "home" || view === "tw") {
+      state.data.home = payload;
+      state.data.tw = payload;
+    }
     state.stale[view] = Boolean(payload.stale);
-    if (payload.quote_date || view !== "tw") saveSnapshot(view, payload);
+    if (payload.quote_date || (view !== "tw" && view !== "home")) saveSnapshot(view === "home" ? "tw" : view, payload);
     if (view === state.view) {
       RENDERERS[view]();
       $("#status").textContent = payload.stale
@@ -1536,7 +1666,7 @@ async function load(view, quiet = false) {
 function show(view) {
   state.view = view;
   for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.view === view);
-  for (const name of ["tw", "us", "screen", "brokers", "watch"]) $(`#view-${name}`).hidden = name !== view;
+  for (const name of ["home", "tw", "us", "screen", "brokers", "watch"]) $(`#view-${name}`).hidden = name !== view;
   if (view === "brokers") {
     if (state.data.brokersMonitor) {
       renderBrokerMonitor(state.data.brokersMonitor);
@@ -1583,6 +1713,7 @@ function show(view) {
     renderLive();
     return;
   }
+  if (view === "home" && state.data.tw && !state.data.home) state.data.home = state.data.tw;
   if (state.data[view]) {
     RENDERERS[view]();
     $("#status").textContent = state.stale[view]
@@ -1670,4 +1801,7 @@ $("#refresh").addEventListener("click", () => {
 });
 
 restoreSnapshots();
-show("tw");
+show("home");
+for (const chip of document.querySelectorAll(".home-links .chip")) {
+  chip.addEventListener("click", () => show(chip.dataset.view));
+}
