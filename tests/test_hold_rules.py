@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from hold_rules import evaluate
-from hold_sec import _asof_rows, concept_rows, split_factor_after, ttm_from_rows
+from hold_sec import _asof_rows, concept_rows, revenue_series_inconsistent, split_factor_after, ttm_from_rows
 
 
 def base_metrics(**overrides):
@@ -36,8 +36,8 @@ def base_metrics(**overrides):
 class HoldRuleTests(unittest.TestCase):
     def test_future_filing_is_ignored_on_asof_date(self):
         rows = [
-            {"start": "2022-01-01", "end": "2022-09-30", "val": 100, "filed": "2022-11-07", "accn": "a"},
-            {"start": "2022-01-01", "end": "2022-12-31", "val": 999, "filed": "2023-02-21", "accn": "b"},
+            {"start": "2022-01-01", "end": "2022-09-30", "val": 100, "filed": "2022-11-07", "form": "10-Q", "accn": "a"},
+            {"start": "2022-01-01", "end": "2022-12-31", "val": 999, "filed": "2023-02-21", "form": "10-K", "accn": "b"},
         ]
         kept = _asof_rows(rows, "2022-12-30")
         self.assertEqual(len(kept), 1)
@@ -46,8 +46,8 @@ class HoldRuleTests(unittest.TestCase):
 
     def test_later_restatement_does_not_rewrite_the_past(self):
         rows = [
-            {"start": "2021-01-01", "end": "2021-12-31", "val": 50, "filed": "2022-02-24", "accn": "old"},
-            {"start": "2021-01-01", "end": "2021-12-31", "val": 80, "filed": "2023-02-21", "accn": "new"},
+            {"start": "2021-01-01", "end": "2021-12-31", "val": 50, "filed": "2022-02-24", "form": "10-K", "accn": "old"},
+            {"start": "2021-01-01", "end": "2021-12-31", "val": 80, "filed": "2023-02-21", "form": "10-K", "accn": "new"},
         ]
         kept = _asof_rows(rows, "2022-12-30")
         self.assertEqual(kept[0]["val"], 50)
@@ -101,15 +101,46 @@ class HoldRuleTests(unittest.TestCase):
         result = evaluate(base_metrics())
         self.assertEqual(result["bucket"], "pass")
 
+    def test_proxy_statement_cannot_override_10k_net_income(self):
+        rows = [
+            {"start": "2025-01-01", "end": "2025-12-31", "val": 3511400000, "filed": "2026-02-17", "form": "10-K", "accn": "k"},
+            {"start": "2025-01-01", "end": "2025-12-31", "val": 3511, "filed": "2026-04-16", "form": "DEF 14A", "accn": "p"},
+        ]
+        kept = _asof_rows(rows, "2026-12-29")
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["val"], 3511400000)
+
+    def test_inconsistent_restated_revenue_needs_a_check(self):
+        rows = [
+            {"start": "2025-01-01", "end": "2025-06-30", "val": 18247000000, "filed": "2026-07-23", "form": "10-Q"},
+            {"start": "2025-01-01", "end": "2025-09-30", "val": 14703000000, "filed": "2026-10-22", "form": "10-Q"},
+        ]
+        self.assertTrue(revenue_series_inconsistent(rows))
+        result = evaluate(base_metrics(revenue_ttm=None, revenue_yoy=None, revenue_needs_check=True))
+        self.assertEqual(result["bucket"], "nodata")
+        self.assertNotEqual(result["bucket"], "pass")
+
+    def test_implausible_share_drop_cannot_pass(self):
+        result = evaluate(base_metrics(dilution_1y=None, share_needs_check=True))
+        self.assertEqual(result["bucket"], "nodata")
+        statuses = {check["id"]: check["status"] for check in result["checks"]}
+        self.assertEqual(statuses["dilution_1y"], "nodata")
+
+    def test_profitable_dilution_is_not_called_unprofitable(self):
+        result = evaluate(base_metrics(net_income_ttm=3_000_000_000, dilution_1y=0.19))
+        self.assertEqual(result["bucket"], "dilution")
+        self.assertIn("仍在獲利", result["sentence"])
+        self.assertNotIn("還沒證明", result["sentence"])
+
     def test_newer_revenue_tag_beats_stale_tag(self):
         facts = {
             "facts": {
                 "us-gaap": {
                     "RevenueFromContractWithCustomerIncludingAssessedTax": {
-                        "units": {"USD": [{"start": "2023-01-01", "end": "2023-03-31", "val": 1, "filed": "2023-05-11"}]}
+                        "units": {"USD": [{"start": "2023-01-01", "end": "2023-03-31", "val": 1, "filed": "2023-05-11", "form": "10-Q"}]}
                     },
                     "Revenues": {
-                        "units": {"USD": [{"start": "2026-01-01", "end": "2026-09-30", "val": 9, "filed": "2026-11-01"}]}
+                        "units": {"USD": [{"start": "2026-01-01", "end": "2026-09-30", "val": 9, "filed": "2026-11-01", "form": "10-Q"}]}
                     },
                 }
             }

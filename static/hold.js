@@ -1,6 +1,6 @@
 (function () {
   const $ = (selector) => document.querySelector(selector);
-  const state = { data: null, list: "pass", loading: false };
+  const state = { data: null, list: "pass", loading: false, growthOnly: false, sortGrowth: false };
 
   function moneyYi(value) {
     if (value == null || !Number.isFinite(Number(value))) return "—";
@@ -23,10 +23,16 @@
       ? `${data.universe.label || ""}。目前流動範圍 ${data.universe.count || 0} 檔。`
       : (data.error || "");
     const test = data.test || {};
-    $("#hold-test").textContent = test.verdict
-      ? `歷史測試：${test.verdict}`
-      : "歷史測試結果會寫在這裡。這不是報酬預測。";
-    const rows = ((data.lists || {})[state.list]) || [];
+    const one = ((test.horizons || {})["1"]) || {};
+    const three = ((test.horizons || {})["3"]) || {};
+    const oneText = one.avg_portfolio == null ? "—" : `${(one.avg_portfolio * 100).toFixed(2)}%`;
+    const oneSpy = one.avg_spy == null ? "—" : `${(one.avg_spy * 100).toFixed(2)}%`;
+    const threeText = three.avg_portfolio == null ? "—" : `${(three.avg_portfolio * 100).toFixed(2)}%`;
+    const threeSpy = three.avg_spy == null ? "—" : `${(three.avg_spy * 100).toFixed(2)}%`;
+    $("#hold-test").textContent = `這套篩選還沒有被證明比 SPY 更好。持有 1 年 ${oneText}，SPY ${oneSpy}；持有 3 年 ${threeText}，SPY ${threeSpy}。多數下市公司不在樣本裡，而且只用價格報酬。這是風險過濾，不是買進清單。`;
+    let rows = [ ...(((data.lists || {})[state.list]) || []) ];
+    if (state.growthOnly) rows = rows.filter((row) => Number(row.revenue_yoy) >= 0.20);
+    if (state.sortGrowth) rows.sort((a, b) => (Number(b.revenue_yoy) || -999) - (Number(a.revenue_yoy) || -999));
     const wrap = $("#hold-table");
     wrap.replaceChildren();
     if (!rows.length) {
@@ -136,6 +142,16 @@
       render();
     });
   }
+  $("#hold-growth-filter").addEventListener("click", () => {
+    state.growthOnly = !state.growthOnly;
+    $("#hold-growth-filter").classList.toggle("active", state.growthOnly);
+    render();
+  });
+  $("#hold-growth-sort").addEventListener("click", () => {
+    state.sortGrowth = !state.sortGrowth;
+    $("#hold-growth-sort").classList.toggle("active", state.sortGrowth);
+    render();
+  });
   $("#hold-lookup-btn").addEventListener("click", lookupFromInput);
   $("#hold-input").addEventListener("keydown", (event) => {
     if (event.key === "Enter") lookupFromInput();

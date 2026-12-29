@@ -96,12 +96,16 @@ def evaluate(metrics: dict) -> dict:
         _trend(metrics, period),
     ]
     risk_reasons = _risk_reasons(metrics)
+    dilution_reasons = _dilution_reasons(metrics)
     missing = [c for c in checks if c["status"] == "nodata"]
     failed = [c for c in checks if c["status"] == "fail"]
 
     if risk_reasons:
         bucket = "risk"
         sentence = "；".join(risk_reasons) + "。"
+    elif dilution_reasons:
+        bucket = "dilution"
+        sentence = "；".join(dilution_reasons) + "。"
     elif missing:
         bucket = "nodata"
         sentence = "有檢查缺少資料，不能當成通過：" + "、".join(c["label"] for c in missing) + "。"
@@ -144,6 +148,8 @@ def _result(metrics: dict, checks: list[dict], bucket: str, sentence: str) -> di
 
 def _revenue_scale(metrics, period):
     value = metrics.get("revenue_ttm")
+    if metrics.get("revenue_needs_check"):
+        return _missing("revenue_scale", period, "營收期間前後不一致，需要再核對，不能當成通過。")
     if value is None:
         return _missing("revenue_scale", period, "沒有近十二個月營收。")
     ok = value >= REVENUE_SCALE_USD
@@ -158,6 +164,8 @@ def _revenue_scale(metrics, period):
 
 def _revenue_growth(metrics, period):
     value = metrics.get("revenue_yoy")
+    if metrics.get("revenue_needs_check"):
+        return _missing("revenue_growth", period, "營收期間前後不一致，需要再核對，不能當成通過。")
     if value is None:
         return _missing("revenue_growth", period, "沒有可比較的前一段十二個月營收。")
     ok = value >= GROWTH_MIN
@@ -210,6 +218,8 @@ def _profitability(metrics, period):
 
 def _dilution(metrics, period, check_id, key, limit, label):
     value = metrics.get(key)
+    if metrics.get("share_needs_check"):
+        return _missing(check_id, period, f"{label}股數變化需要再核對，不能當成通過。")
     if value is None:
         return _missing(check_id, period, f"沒有拆股還原後的{label}股數變化。")
     ok = value <= limit
@@ -293,12 +303,27 @@ def _risk_reasons(metrics: dict) -> list[str]:
         reasons.append(f"近十二個月營收只有 {revenue/1e6:.1f} 百萬美元，規模還太小")
     if income is not None and income < 0 and d1 is not None and d1 > DILUTION_1Y_MAX:
         reasons.append("還在虧錢，而且一年內股數明顯增加，比較像靠增資撐住")
-    if d1 is not None and d1 > DILUTION_1Y_FLAG:
+    profitable = income is not None and income > 0
+    if not profitable and d1 is not None and d1 > DILUTION_1Y_FLAG:
         reasons.append(f"一年拆股還原股數增加 {d1*100:.0f}%，稀釋偏重")
-    if d3 is not None and d3 > DILUTION_3Y_FLAG:
+    if not profitable and d3 is not None and d3 > DILUTION_3Y_FLAG:
         reasons.append(f"三年拆股還原股數增加 {d3*100:.0f}%，稀釋偏重")
     if fcf is not None and fcf < 0 and cash is not None and abs(fcf) > 0:
         years = cash / abs(fcf)
         if years < RUNWAY_YEARS_FLAG:
             reasons.append(f"自由現金流為負，現金大約只夠 {years:.1f} 年")
+    return reasons
+
+
+def _dilution_reasons(metrics: dict) -> list[str]:
+    income = metrics.get("net_income_ttm")
+    if income is None or income <= 0:
+        return []
+    reasons = []
+    d1 = metrics.get("dilution_1y")
+    d3 = metrics.get("dilution_3y")
+    if d1 is not None and d1 > DILUTION_1Y_FLAG:
+        reasons.append(f"公司仍在獲利，但一年拆股還原股數增加 {d1*100:.0f}%，稀釋偏重")
+    if d3 is not None and d3 > DILUTION_3Y_FLAG:
+        reasons.append(f"公司仍在獲利，但三年拆股還原股數增加 {d3*100:.0f}%，稀釋偏重")
     return reasons

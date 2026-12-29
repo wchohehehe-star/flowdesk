@@ -92,9 +92,9 @@ def run(limit: int = 400) -> dict:
         }
     beat_1y = (summary.get("1") or {}).get("avg_excess")
     beat_3y = (summary.get("3") or {}).get("avg_excess")
-    verdict = "這次測試沒有穩定贏過 SPY，頁面只當風險過濾，不當成買進清單。"
-    if beat_1y is not None and beat_3y is not None and beat_1y > 0 and beat_3y > 0:
-        verdict = "這次樣本裡平均報酬高過 SPY，但仍有倖存者偏差，不能當成會預測報酬。"
+    verdict = "這套篩選還沒有被證明比 SPY 更好。這是風險過濾，不是買進清單。"
+    if beat_1y is None or beat_3y is None:
+        verdict = "歷史測試資料不足，不能說這套篩選比 SPY 更好。"
     payload = {
         "rule": "符合條件，季底形成，申報日對齊，隔日收盤進場",
         "cost": COST,

@@ -138,6 +138,11 @@
       <p class="explain" id="hold-intro">這是美股第一版，用來分開「已經能賺錢的生意」和「還沒證明能賺錢」的公司。名單只供進一步查核，不是買進訊號，也不預測報酬。台股下一步再做。</p>
       <p class="explain" id="hold-universe"></p>
       <p class="explain" id="hold-test"></p>
+      <p class="explain">原本規則只要求營收年增不是負的。下面可以另外只看年增至少 20% 的公司，並改依年增排序。</p>
+      <div class="subtabs" id="hold-tools">
+        <button type="button" class="chip" id="hold-growth-filter">只看年增至少 20%</button>
+        <button type="button" class="chip" id="hold-growth-sort">依營收年增排序</button>
+      </div>
       <div class="watch-add">
         <input id="hold-input" type="text" placeholder="查一檔美股代號（例：PLTR）" autocomplete="off">
         <button id="hold-lookup-btn" type="button">查單檔</button>
@@ -145,7 +150,8 @@
       <div class="subtabs" id="hold-lists">
         <button type="button" class="chip active" data-list="pass">符合條件</button>
         <button type="button" class="chip" data-list="near">快符合</button>
-        <button type="button" class="chip" data-list="risk">高風險</button>
+        <button type="button" class="chip" data-list="risk">高風險：還沒證明能賺錢</button>
+        <button type="button" class="chip" data-list="dilution">稀釋偏重</button>
       </div>
       <div id="hold-table"></div>
       <div class="detail" id="hold-detail" hidden></div>

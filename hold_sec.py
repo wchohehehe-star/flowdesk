@@ -13,6 +13,7 @@ from statistics import median
 from common import NETWORK_ERRORS, fetch_json
 
 SEC_UA = "flowdesk/1.0 (public research; no personal data)"
+ALLOWED_FORMS = {"10-K", "10-Q", "10-K/A", "10-Q/A"}
 CACHE = Path(__file__).resolve().parent / ".cache" / "hold"
 SEC_GAP = 0.13
 _LAST_SEC = 0.0
@@ -143,6 +144,8 @@ def _asof_rows(rows: list[dict], asof: str) -> list[dict]:
     for row in rows:
         filed = str(row.get("filed") or "")
         if not filed or filed > asof:
+            continue
+        if str(row.get("form") or "") not in ALLOWED_FORMS:
             continue
         key = (row.get("start") or "", row.get("end") or "", row.get("unit") or "")
         prev = chosen.get(key)
@@ -363,11 +366,40 @@ def fetch_prices(symbol: str, range_: str = "10y") -> dict:
 
 
 def split_factor_after(splits: list[dict], day: str) -> float:
+    """Adjust only for splits after this date. Callers should pass the filing date when a later filing already restated the share count."""
     factor = 1.0
     for split in splits:
         if split["date"] > day and split["denominator"]:
             factor *= split["numerator"] / split["denominator"]
     return factor
+
+
+def revenue_series_inconsistent(rows: list[dict]) -> bool:
+    """True when a longer year-to-date figure is smaller than a shorter one in the same fiscal year."""
+    by_start: dict[str, list[dict]] = {}
+    for row in rows:
+        if row.get("start") and row.get("end") and row.get("val") is not None:
+            by_start.setdefault(row["start"], []).append(row)
+    for group in by_start.values():
+        group.sort(key=lambda r: r["end"])
+        for earlier, later in zip(group, group[1:]):
+            if float(later["val"]) + 1 < float(earlier["val"]) * 0.98:
+                return True
+    return False
+
+
+def share_points(facts: dict, asof: str) -> list[dict]:
+    """Latest restated outstanding shares, falling back to basic weighted shares."""
+    outstanding = []
+    for taxonomy, concept in (("dei", "EntityCommonStockSharesOutstanding"), ("us-gaap", "CommonStockSharesOutstanding")):
+        rows, _unit = concept_rows(facts, ((taxonomy, concept),), asof)
+        outstanding.extend(row for row in rows if row.get("end") and not row.get("start") and float(row.get("val") or 0) > 0)
+    if outstanding:
+        latest_end = max(row["end"] for row in outstanding)
+        if latest_end >= (date.fromisoformat(asof) - timedelta(days=550)).isoformat():
+            return outstanding
+    rows, _unit = concept_rows(facts, (("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic"),), asof)
+    return [row for row in rows if row.get("end") and float(row.get("val") or 0) > 0]
 
 
 def price_stats(prices: dict, asof: str | None = None) -> dict:
@@ -427,9 +459,10 @@ def build_metrics(ticker: str, cik: int, name: str, asof: str, prices: dict | No
     ocf_rows, ocf_unit = concept_rows(facts, OCF_CONCEPTS, asof)
     capex_rows, capex_unit = concept_rows(facts, CAPEX_CONCEPTS, asof)
     cash_rows, cash_unit = concept_rows(facts, CASH_CONCEPTS, asof)
-    share_rows, share_unit = concept_rows(facts, SHARE_CONCEPTS, asof)
+    share_rows = share_points(facts, asof)
 
     revenue = ttm_from_rows(revenue_rows)
+    revenue_check = revenue_series_inconsistent(revenue_rows)
     if not revenue:
         metrics["insufficient"] = True
         metrics["insufficient_reason"] = "沒有可用的近十二個月營收。外國發行人或 XBRL 過舊時會這樣，不能用猜測補上。"
@@ -473,13 +506,22 @@ def build_metrics(ticker: str, cik: int, name: str, asof: str, prices: dict | No
     def adj(point):
         if not point:
             return None
-        return float(point["val"]) * split_factor_after(splits, point["end"])
+        # A later filing that restates an old period is usually already split-adjusted.
+        basis = point.get("filed") or point["end"]
+        return float(point["val"]) * split_factor_after(splits, basis)
 
     now_shares = adj(shares_now)
     old_1y = adj(shares_1y)
     old_3y = adj(shares_3y)
     dilution_1y = None if not now_shares or not old_1y else now_shares / old_1y - 1
     dilution_3y = None if not now_shares or not old_3y else now_shares / old_3y - 1
+    share_check = False
+    if dilution_1y is not None and (dilution_1y <= -0.20 or dilution_1y >= 0.50):
+        share_check = True
+        dilution_1y = None
+    if dilution_3y is not None and (dilution_3y <= -0.30 or dilution_3y >= 0.80):
+        share_check = True
+        dilution_3y = None
 
     stats = price_stats(prices or {}, asof) if prices else {}
     price = stats.get("price")
@@ -494,8 +536,9 @@ def build_metrics(ticker: str, cik: int, name: str, asof: str, prices: dict | No
     metrics.update({
         "period": revenue_usd["end"],
         "filed": revenue_usd.get("filed") or revenue.get("filed"),
-        "revenue_ttm": revenue_usd["value"],
-        "revenue_yoy": None if not revenue_usd.get("prior") else revenue_usd["value"] / revenue_usd["prior"] - 1,
+        "revenue_ttm": None if revenue_check else revenue_usd["value"],
+        "revenue_yoy": None if revenue_check or not revenue_usd.get("prior") else revenue_usd["value"] / revenue_usd["prior"] - 1,
+        "revenue_needs_check": revenue_check,
         "net_income_ttm": None if not income else income["value"],
         "net_income_prior": None if not income else income.get("prior"),
         "ocf_ttm": None if not ocf else ocf["value"],
@@ -506,6 +549,7 @@ def build_metrics(ticker: str, cik: int, name: str, asof: str, prices: dict | No
         "shares": now_shares,
         "dilution_1y": dilution_1y,
         "dilution_3y": dilution_3y,
+        "share_needs_check": share_check,
         "price": price,
         "price_date": stats.get("price_date"),
         "sma200": stats.get("sma200"),

@@ -102,10 +102,10 @@ def public_payload(payload: dict) -> dict:
         "coverage": payload.get("coverage"),
         "test": payload.get("test") or {},
         "notes": payload.get("notes") or [],
-        "counts": {name: len(lists.get(name) or []) for name in ("pass", "near", "risk")},
+        "counts": {name: len(lists.get(name) or []) for name in ("pass", "near", "risk", "dilution")},
         "lists": {
             name: [compact_row(payload["companies"].get(ticker) or {"ticker": ticker}) for ticker in (lists.get(name) or [])]
-            for name in ("pass", "near", "risk")
+            for name in ("pass", "near", "risk", "dilution")
         },
     }
 
@@ -195,7 +195,7 @@ def build_snapshot(limit: int = 450) -> dict:
     asof = datetime.now(TW).date().isoformat()
     universe = choose_universe(limit)
     companies = {}
-    lists = {"pass": [], "near": [], "risk": []}
+    lists = {"pass": [], "near": [], "risk": [], "dilution": []}
     coverage = {"requested": 0, "priced": 0, "facts": 0, "liquid": 0, "failed": 0}
     wanted = {row["ticker"]: row for row in universe}
     ticker_map = {row["ticker"]: row for row in load_exchange_tickers()}
@@ -229,6 +229,7 @@ def build_snapshot(limit: int = 450) -> dict:
     notes = [
         "這是美股第一版，台股下一步再做。",
         "名單是進一步查核用，不是買進訊號，也不預測報酬。",
+        "原本規則只要求營收年增不是負的。年增至少 20% 只是額外篩選，不是通過條件。",
         "缺資料會標成資料不足，不會當成通過。",
         "範圍：SEC 公開流通市值較大、且近 20 日成交金額中位數至少 2,000 萬美元、股價至少 5 美元的大型與中型股。",
     ]

@@ -8,20 +8,20 @@
   "horizons": {
     "1": {
       "n_dates": 31,
-      "avg_names": 61.6,
-      "avg_portfolio": 0.1654,
+      "avg_names": 59.1,
+      "avg_portfolio": 0.1682,
       "avg_spy": 0.1474,
-      "avg_excess": 0.018,
-      "beat_share": 0.548
+      "avg_excess": 0.0207,
+      "beat_share": 0.613
     },
     "3": {
       "n_dates": 23,
-      "avg_names": 55.3,
-      "avg_portfolio": 0.4902,
+      "avg_names": 52.9,
+      "avg_portfolio": 0.4912,
       "avg_spy": 0.4805,
-      "avg_excess": 0.0096,
+      "avg_excess": 0.0107,
       "beat_share": 0.652
     }
   },
-  "verdict": "這次樣本裡平均報酬高過 SPY，但仍有倖存者偏差，不能當成會預測報酬。"
+  "verdict": "這套篩選還沒有被證明比 SPY 更好。這是風險過濾，不是買進清單。"
 }
