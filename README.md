@@ -87,6 +87,9 @@ $env:FLOWDESK_PASSWORD = "換成你的密碼"
 | `tw_screen.py` | 台股法人觀察名單與融資暴增 |
 | `us_sectors.py` | 美股族群資金流向 |
 | `common.py` | 共用的連線、數字解析、快取 |
+| `eval_edge.py` | 選股訊號的樣本外驗證 |
+| `docs/訊號優勢驗證.md` | 驗證方法、判定與限制 |
+| `results/signal_eval.json` | 驗證的機器可讀結果 |
 | `static/` | 網頁畫面 |
 
 ## 限制

@@ -185,22 +185,22 @@ def pack_signal(name: str, trades_by_h: dict[int, list[dict]], cost: float, note
         packed["horizons"][str(h)] = horizon_pack
         oos_verdicts.append(verdict)
     if all(v == "資料不足" for v in oos_verdicts):
-        packed["verdict"] = "資料不足"
-    elif any(v == "有效" for v in oos_verdicts) and all(v != "看不出優勢" or True for v in oos_verdicts):
-        # A signal is 有效 only if every horizon with enough data is 有效.
-        usable = [v for v in oos_verdicts if v != "資料不足"]
-        if usable and all(v == "有效" for v in usable) and len(usable) == len(oos_verdicts):
-            packed["verdict"] = "有效"
-        elif usable and all(v == "有效" for v in usable):
-            packed["verdict"] = "有效"
-        elif any(v == "有效" for v in usable) and any(v == "看不出優勢" for v in usable):
-            packed["verdict"] = "看不出優勢"
-        elif usable:
-            packed["verdict"] = "看不出優勢"
-        else:
-            packed["verdict"] = "資料不足"
+        packed["oos_rule_verdict"] = "資料不足"
+    elif all(v == "有效" for v in oos_verdicts):
+        packed["oos_rule_verdict"] = "有效"
     else:
-        packed["verdict"] = "看不出優勢" if any(v == "看不出優勢" for v in oos_verdicts) else "資料不足"
+        packed["oos_rule_verdict"] = "看不出優勢"
+    # Robust label: OOS excess must clear the pre-registered rule, and the earlier
+    # in-sample window must at least have a positive mean excess. A result that
+    # appears only after 2025 is treated as 看不出優勢.
+    robust = packed["oos_rule_verdict"]
+    if robust == "有效":
+        for h in HORIZONS:
+            ins = packed["horizons"][str(h)]["in_sample"]
+            if (ins.get("date_mean_excess_ew") or 0) <= 0:
+                robust = "看不出優勢"
+                break
+    packed["verdict"] = robust
     return packed
 
 
@@ -269,6 +269,7 @@ def evaluate_tw(book: dict, companies: dict, themes: dict) -> dict:
         "tw_trust_buy": {h: [] for h in HORIZONS},
         "tw_foreign_and_trust": {h: [] for h in HORIZONS},
         "tw_inst_streak3": {h: [] for h in HORIZONS},
+        "tw_control_liquid_up": {h: [] for h in HORIZONS},
     }
 
     n = len(book["calendar"])
@@ -276,22 +277,6 @@ def evaluate_tw(book: dict, companies: dict, themes: dict) -> dict:
         entry = book["panel"][i]
         prev = book["panel"][i - 1]
         inst = entry.get("inst") or {}
-        # Institutional lists
-        suitable = []
-        for code, row in entry["rows"].items():
-            flow = inst.get(code)
-            if not flow:
-                continue
-            if row["value"] < 100_000_000:
-                continue
-            if not (0 < row["chg"] < 9.5):
-                continue
-            if flow["inst"] > 0 and (flow["foreign"] > 0 or flow["trust"] > 0):
-                inst_value = flow["inst"] * row["close"]
-                suitable.append((code, inst_value, flow, row))
-        suitable.sort(key=lambda x: x[1], reverse=True)
-        ranked_codes = {code for code, *_ in suitable[:40]}
-        top10 = {code for code, *_ in suitable[:10]}
 
         def add_stock(bucket, code, extra=None):
             for h in HORIZONS:
@@ -303,6 +288,24 @@ def evaluate_tw(book: dict, companies: dict, themes: dict) -> dict:
                     trade.update(extra)
                 attach_excess(trade, universe, market, i, h)
                 signals[bucket][h].append(trade)
+
+        # Institutional lists
+        suitable = []
+        for code, row in entry["rows"].items():
+            flow = inst.get(code)
+            if not flow:
+                continue
+            if row["value"] < 100_000_000:
+                continue
+            if not (0 < row["chg"] < 9.5):
+                continue
+            add_stock("tw_control_liquid_up", code)
+            if flow["inst"] > 0 and (flow["foreign"] > 0 or flow["trust"] > 0):
+                inst_value = flow["inst"] * row["close"]
+                suitable.append((code, inst_value, flow, row))
+        suitable.sort(key=lambda x: x[1], reverse=True)
+        ranked_codes = {code for code, *_ in suitable[:40]}
+        top10 = {code for code, *_ in suitable[:10]}
 
         for code, inst_value, flow, row in suitable:
             add_stock("tw_inst_suitable", code, {"inst_value": inst_value})
@@ -409,6 +412,7 @@ def evaluate_tw(book: dict, companies: dict, themes: dict) -> dict:
         "tw_trust_buy": "台股法人名單中的投信買超",
         "tw_foreign_and_trust": "台股外資與投信同買",
         "tw_inst_streak3": "台股三大法人連買至少 3 日",
+        "tw_control_liquid_up": "對照：上市、成交>=1億、上漲但未近漲停（不看法人）",
     }
     for key, label in labels.items():
         packed[key] = pack_signal(label, signals[key], TW_ROUND_TRIP_PCT, notes_common)
