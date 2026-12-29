@@ -121,9 +121,25 @@ class BrowserBoardTextTests(unittest.TestCase):
         self.helper.cdp("Runtime.enable")
         self.helper.cdp("Page.navigate", {"url": self.base + "/"})
         time.sleep(0.8)
+        self.helper.evaluate(
+            "new Promise((resolve) => {"
+            "  const started = Date.now();"
+            "  const tick = () => {"
+            "    if (!state.loading.tw && !state.loading.home) return resolve(true);"
+            "    if (Date.now() - started > 15000) return resolve(false);"
+            "    setTimeout(tick, 100);"
+            "  };"
+            "  tick();"
+            "})"
+        )
         for name, payload in STATES.items():
             text = self.helper.evaluate(
+                "clearBoardPoll();"
+                "state.loading.tw = false;"
+                "state.stale.tw = false;"
+                "state.stale.home = false;"
                 "state.data.tw = " + __import__("json").dumps(payload, ensure_ascii=False) + ";"
+                "state.data.home = state.data.tw;"
                 "show('tw');"
                 "renderTw();"
                 "document.querySelector('#view-tw').innerText + ' ' + document.querySelector('#headline').innerText;"

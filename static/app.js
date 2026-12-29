@@ -59,6 +59,8 @@ const state = {
   twDays: 1,
   screenList: "suitable",
   stale: {},
+  pollTimer: null,
+  pollDelay: 2500,
 };
 
 const SNAPSHOT_KEY = "flowdesk_last_snapshot_v1";
@@ -90,6 +92,41 @@ function restoreSnapshots() {
       state.stale[view] = true;
     }
   }
+  if (state.data.tw) {
+    state.data.home = state.data.tw;
+    state.stale.home = true;
+    state.stale.tw = true;
+  }
+}
+
+function boardPending(payload) {
+  return Boolean(
+    payload && (
+      payload.stale
+      || payload.status === "loading"
+      || payload.status === "preliminary"
+      || payload.status === "error"
+      || payload.refreshing
+      || payload.sections_pending
+    )
+  );
+}
+
+function clearBoardPoll() {
+  if (state.pollTimer) clearTimeout(state.pollTimer);
+  state.pollTimer = null;
+}
+
+function scheduleBoardPoll(view, backoff = false) {
+  if (state.view !== "home" && state.view !== "tw") return;
+  if (state.pollTimer) return;
+  const delay = backoff ? state.pollDelay : 2500;
+  state.pollTimer = setTimeout(() => {
+    state.pollTimer = null;
+    if (state.view === "home" || state.view === "tw") load(state.view, true);
+  }, delay);
+  if (backoff) state.pollDelay = Math.min(state.pollDelay * 2, 15000);
+  else state.pollDelay = 2500;
 }
 
 function el(tag, className, text) {
@@ -1568,25 +1605,37 @@ function renderLive() {
   badge.textContent = live ? `盤中 · 資料時間 ${data.generated_at.slice(11, 16)}` : "";
 }
 
+function syncRefreshButton() {
+  const view = state.view;
+  const loading = view === "home" || view === "tw"
+    ? state.loading.tw
+    : view === "watch"
+      ? state.loading.tw || state.loading.us
+      : state.loading[view];
+  $("#refresh").disabled = Boolean(loading);
+}
+
 async function load(view, quiet = false) {
-  if (state.loading[view]) return;
-  state.loading[view] = true;
-  if (view === state.view) $("#refresh").disabled = true;
+  const board = view === "home" || view === "tw";
+  const loadingKey = board ? "tw" : view;
+  if (state.loading[loadingKey]) return;
+  state.loading[loadingKey] = true;
+  syncRefreshButton();
+  const previous = board ? (state.data.home || state.data.tw) : state.data[view];
   if (!quiet && view === state.view) {
-    $("#status").textContent = state.stale[view]
-      ? `先顯示上次資料（${state.data[view].generated_at}），新資料讀取中。`
-      : state.data[view]
+    $("#status").textContent = (board ? state.stale.home || state.stale.tw : state.stale[view])
+      ? `先顯示上次資料（${previous.generated_at}），新資料讀取中。`
+      : previous
         ? "更新中。"
         : view === "screen"
           ? "台股法人名單讀取中。這頁要等收盤行情、法人和融資資料，完成後才會換上。"
           : "第一次讀取全市場資料，大約要 15 到 40 秒。";
   }
   try {
-    const response = await fetch(view === "home" ? ENDPOINTS.tw : ENDPOINTS[view], { cache: "no-store" });
-    const payload = await response.json();
+    const response = await fetch(board ? ENDPOINTS.tw : ENDPOINTS[view], { cache: "no-store" });
+    let payload = await response.json();
     if (!response.ok) throw new Error(payload.error || "讀取失敗");
-    const previous = state.data[view];
-    if ((view === "tw" || view === "home") && previous && previous.quote_date && !payload.quote_date) {
+    if (board && previous && previous.quote_date && !payload.quote_date) {
       payload = {
         ...previous,
         stale: true,
@@ -1595,40 +1644,49 @@ async function load(view, quiet = false) {
       };
     }
     state.data[view] = payload;
-    if (view === "home" || view === "tw") {
+    if (board) {
       state.data.home = payload;
       state.data.tw = payload;
+      state.stale.home = Boolean(payload.stale);
+      state.stale.tw = Boolean(payload.stale);
+    } else {
+      state.stale[view] = Boolean(payload.stale);
     }
-    state.stale[view] = Boolean(payload.stale);
-    if (payload.quote_date || (view !== "tw" && view !== "home")) saveSnapshot(view === "home" ? "tw" : view, payload);
-    if (view === state.view) {
-      RENDERERS[view]();
-      $("#status").textContent = payload.stale
-        ? `先顯示上次資料（${payload.stale_generated_at || payload.generated_at}），新資料讀取中。`
+    if (payload.quote_date || !board) saveSnapshot(board ? "tw" : view, payload);
+    if (view === state.view || (board && (state.view === "home" || state.view === "tw"))) {
+      if (state.view === "home" || state.view === "tw" || state.view === view) RENDERERS[state.view]();
+      const showingOld = Boolean(payload.stale || (board && boardPending(payload) && previous && previous.generated_at !== payload.generated_at));
+      $("#status").textContent = showingOld || payload.stale
+        ? `先顯示上次資料（${payload.stale_generated_at || previous?.generated_at || payload.generated_at}），新資料讀取中。`
         : `更新時間 ${payload.generated_at}`;
-      if (payload.stale || payload.status === "loading" || payload.status === "preliminary" || payload.refreshing || payload.sections_pending) {
+      if (board && boardPending(payload)) {
+        scheduleBoardPoll(view);
+      } else if (board) {
+        clearBoardPoll();
+        state.pollDelay = 2500;
+      } else if (payload.stale || payload.status === "loading" || payload.status === "preliminary" || payload.refreshing || payload.sections_pending) {
         setTimeout(() => {
           if (state.view === view) load(view, true);
         }, 2500);
       }
     }
   } catch (error) {
-    if (view === state.view) {
-      $("#status").textContent = state.data[view]
-        ? `更新失敗，仍顯示上次資料：${error.message}`
+    if (view === state.view || (board && (state.view === "home" || state.view === "tw"))) {
+      $("#status").textContent = previous
+        ? `先顯示上次資料（${previous.generated_at}），新資料讀取中。更新失敗：${error.message}`
         : `讀取失敗：${error.message}`;
     }
+    if (board) scheduleBoardPoll(view, true);
   } finally {
-    state.loading[view] = false;
-    if (view === state.view) {
-      $("#refresh").disabled = false;
-      renderLive();
-    }
+    state.loading[loadingKey] = false;
+    syncRefreshButton();
+    renderLive();
   }
 }
 
 function show(view) {
   state.view = view;
+  syncRefreshButton();
   for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.view === view);
   for (const name of ["home", "tw", "us", "screen", "brokers", "hold", "watch"]) $(`#view-${name}`).hidden = name !== view;
   if (view === "hold") {
@@ -1682,7 +1740,18 @@ function show(view) {
     renderLive();
     return;
   }
-  if (view === "home" && state.data.tw && !state.data.home) state.data.home = state.data.tw;
+  if (view === "home" || view === "tw") {
+    const shared = state.data.home || state.data.tw;
+    if (shared) {
+      state.data.home = shared;
+      state.data.tw = shared;
+    }
+    const stale = Boolean(state.stale.home || state.stale.tw);
+    state.stale.home = stale;
+    state.stale.tw = stale;
+  } else {
+    clearBoardPoll();
+  }
   if (state.data[view]) {
     RENDERERS[view]();
     $("#status").textContent = state.stale[view]
