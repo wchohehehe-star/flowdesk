@@ -856,7 +856,57 @@ def _quote_from_close(close: float, change_pct: float, value: float, high: float
     }
 
 
-def load_official_close(day: date, companies: dict[str, dict], on_listed=None) -> tuple[dict[str, dict], str, str, list[str], dict]:
+_OTC_OFFICIAL_LOCK = threading.Lock()
+_OTC_OFFICIAL_RUNNING = False
+
+
+def start_official_otc_fetch(day: date, companies: dict[str, dict], on_ready=None) -> None:
+    """Fetch the official TPEx close without blocking the board."""
+    global _OTC_OFFICIAL_RUNNING
+    kept = kept_official_close(day.isoformat())
+    if kept["otc"] and kept.get("otc_source") == "official_close":
+        return
+    with _OTC_OFFICIAL_LOCK:
+        if _OTC_OFFICIAL_RUNNING:
+            return
+        _OTC_OFFICIAL_RUNNING = True
+
+    def _run():
+        global _OTC_OFFICIAL_RUNNING
+        try:
+            otc_date, values, closes = load_otc_session(day)
+            if otc_date != day.isoformat() or not closes:
+                return
+            prev_closes = {}
+            for prev_day in recent_days(8, day - timedelta(days=1)):
+                session = load_session(prev_day)
+                if session and session.get("closes"):
+                    prev_closes = session["closes"]
+                    break
+            otc_quotes = {}
+            for code, close in closes.items():
+                prev = prev_closes.get(code) or close
+                otc_quotes[code] = {
+                    "price": close,
+                    "prev": prev,
+                    "open": None,
+                    "high": close,
+                    "low": close,
+                    "value": values.get(code) or 0,
+                }
+            remember_official_close(day.isoformat(), "otc", otc_quotes, "official_close")
+            if on_ready:
+                on_ready()
+        except NETWORK_ERRORS as exc:
+            print(f"[tpex] official OTC close retry later: {exc}")
+        finally:
+            with _OTC_OFFICIAL_LOCK:
+                _OTC_OFFICIAL_RUNNING = False
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def load_official_close(day: date, companies: dict[str, dict], on_listed=None, on_otc=None, on_official=None) -> tuple[dict[str, dict], str, str, list[str], dict]:
     """Official whole-market close. Listed and OTC dates are checked separately."""
     notes = []
     quotes: dict[str, dict] = {}
@@ -892,47 +942,20 @@ def load_official_close(day: date, companies: dict[str, dict], on_listed=None) -
         otc_source = "official_close"
         notes.append(f"上櫃官方收盤沿用已核對的 {otc_date} 資料，沒有重抓。")
     else:
+        start_official_otc_fetch(day, companies, on_ready=on_official)
+        notes.append("上櫃官方收盤改在背景讀取，不擋住族群排行。")
         try:
-            otc_date, values, closes = load_otc_session(day)
-            if otc_date != day.isoformat():
-                notes.append(f"上櫃官方收盤日期是 {otc_date}，不是要求的 {day.isoformat()}，沒有拿來當今天的資料。")
-                otc_date = ""
-            elif listed_date and otc_date != listed_date:
-                notes.append(f"上市收盤日 {listed_date} 與上櫃收盤日 {otc_date} 不同，沒有混在一起。")
-                otc_date = ""
-            else:
-                prev_closes = {}
-                for prev_day in recent_days(8, day - timedelta(days=1)):
-                    session = load_session(prev_day)
-                    if session and session.get("closes"):
-                        prev_closes = session["closes"]
-                        break
-                otc_quotes = {}
-                for code, close in closes.items():
-                    prev = prev_closes.get(code) or close
-                    otc_quotes[code] = {
-                        "price": close,
-                        "prev": prev,
-                        "open": None,
-                        "high": close,
-                        "low": close,
-                        "value": values.get(code) or 0,
-                    }
-                quotes.update(otc_quotes)
-                remember_official_close(day.isoformat(), "otc", otc_quotes, "official_close")
-                otc_source = "official_close"
-        except NETWORK_ERRORS as exc:
-            notes.append(f"上櫃官方收盤尚未取得（{exc}）")
-            try:
-                fallback = load_otc_mis_fallback(day.isoformat(), companies)
-            except NETWORK_ERRORS as fallback_exc:
-                fallback = {}
-                notes.append(f"上櫃 MIS 備援也讀不到（{fallback_exc}）")
-            if fallback:
-                quotes.update(fallback)
-                otc_date = day.isoformat()
-                otc_source = "mis_fallback"
-                notes.append("上櫃官方收盤讀不到，上櫃改用 MIS 最後行情。這不是櫃買官方收盤統計。")
+            fallback = load_otc_mis_fallback(day.isoformat(), companies)
+        except NETWORK_ERRORS as fallback_exc:
+            fallback = {}
+            notes.append(f"上櫃 MIS 備援讀不到（{fallback_exc}）")
+        if fallback:
+            quotes.update(fallback)
+            otc_date = day.isoformat()
+            otc_source = "mis_fallback"
+            notes.append("上櫃先用 MIS 最後行情。這不是櫃買官方收盤統計。官方檔到了會再換上，且不會用比較少的檔數蓋掉這份。")
+            if on_otc:
+                on_otc(dict(quotes), otc_date, list(notes))
     if listed_date and not otc_date:
         notes.append(f"目前顯示上市官方收盤 {listed_date}。上櫃官方收盤還沒對上同一天。")
     elif otc_date and not listed_date:

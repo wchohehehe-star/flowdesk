@@ -10,6 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import app
 
@@ -60,7 +61,7 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), {"ok": True})
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
-        self.assertEqual(headers.get("Referrer-Policy"), "no-referrer")
+        self.assertEqual(headers.get("Referrer-Policy"), "same-origin")
         self.assertIn("frame-ancestors 'none'", headers.get("Content-Security-Policy"))
         self.assertEqual(headers.get("Cache-Control"), "no-store")
 
@@ -103,10 +104,10 @@ class SecurityTests(unittest.TestCase):
 
     def test_login_throttle_ignores_spoofed_forwarded_for_on_local_bind(self):
         app._LOGIN_FAILS.clear()
+        app._GLOBAL_LOGIN_FAILS.clear()
         body = urllib.parse.urlencode({"password": "wrong-password", "next": "/"}).encode()
-        last = 0
         for index in range(app.LOGIN_LIMIT + 1):
-            last, _headers, _body = self.request(
+            status, _headers, _body = self.request(
                 "/login",
                 method="POST",
                 data=body,
@@ -115,7 +116,45 @@ class SecurityTests(unittest.TestCase):
                     "X-Forwarded-For": f"203.0.113.{index}",
                 },
             )
-        self.assertEqual(last, 429)
+            self.assertEqual(status, 303)
+        self.assertEqual(len(app._LOGIN_FAILS), 1)
+        good = urllib.parse.urlencode({"password": "owner-password", "next": "/"}).encode()
+        status, headers, _body = self.request(
+            "/login",
+            method="POST",
+            data=good,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 303)
+        self.assertIn("flowdesk_auth=", headers.get("Set-Cookie") or "")
+
+    def test_null_origin_allowed_only_for_same_origin_fetch(self):
+        app._LOGIN_FAILS.clear()
+        body = urllib.parse.urlencode({"password": "owner-password", "next": "/"}).encode()
+        status, _headers, _body = self.request(
+            "/login",
+            method="POST",
+            data=body,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "null",
+            },
+        )
+        self.assertEqual(status, 403)
+        status, headers, _body = self.request(
+            "/login",
+            method="POST",
+            data=body,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "null",
+                "Sec-Fetch-Site": "same-origin",
+            },
+        )
+        self.assertEqual(status, 303)
+        self.assertIn("flowdesk_auth=", headers.get("Set-Cookie") or "")
+        status, headers, _body = self.request("/login")
+        self.assertEqual(headers.get("Referrer-Policy"), "same-origin")
 
     def test_public_host_without_password_fails_closed(self):
         app.PASSWORD = ""
@@ -184,7 +223,7 @@ class SecurityTests(unittest.TestCase):
         self.assertIn(b"24", body)
 
     def test_chart_escape_is_present(self):
-        source = open("/workspace/static/app.js", encoding="utf-8").read()
+        source = (Path(__file__).resolve().parents[1] / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn("function escapeHtml", source)
         self.assertIn("escapeHtml(data.broker)", source)
         self.assertNotIn("${data.broker} ${bucket", source)

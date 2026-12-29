@@ -24,6 +24,7 @@ from tw_data import (
     load_index_range,
     load_live_quotes,
     load_official_close,
+    start_official_otc_fetch,
     load_otc_closes,
     load_themes,
     load_twii_closes,
@@ -498,7 +499,34 @@ def build_tw_sectors() -> dict:
                             "otc_expected": cov.get("otc_requested") or 0,
                         },
                     }
-            quotes, quote_date, quote_time, quote_notes, coverage = load_official_close(today, companies, on_listed=_listed_ready)
+            def _otc_ready(otc_quotes, otc_date, otc_notes):
+                with _BOARD_LOCK:
+                    current = _BOARD.get("payload")
+                    if current and current.get("status") == "ready" and current.get("sectors"):
+                        return
+                cov = coverage_report(companies, otc_quotes, 0, 0)
+                cov["source"] = "official_close+mis_otc"
+                cov["otc_source"] = "mis_fallback"
+                with _BOARD_LOCK:
+                    _BOARD["payload"] = {
+                        "market": "tw",
+                        "status": "loading",
+                        "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                        "quote_date": otc_date,
+                        "quote_time": "收盤",
+                        "live": False,
+                        "rankings_valid": bool(cov.get("trustworthy")),
+                        "coverage": cov,
+                        "notes": notes + otc_notes + ["上市收盤與上櫃 MIS 行情已到，族群排行還在計算。"],
+                        "sectors": [],
+                        "themes": [],
+                        "total_value": None,
+                        "up": None,
+                        "down": None,
+                    }
+            quotes, quote_date, quote_time, quote_notes, coverage = load_official_close(
+                today, companies, on_listed=_listed_ready, on_otc=_otc_ready, on_official=_official_otc_arrived
+            )
         except RuntimeError as exc:
             notes.append(f"收盤後官方全市場資料還沒齊（{exc}）。")
     if not quotes:
@@ -665,6 +693,28 @@ def build_tw_sectors() -> dict:
         notes.append(f"主題分類暫時讀不到，先看官方產業（{exc}）")
     themes = build_groups(theme_groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
     sectors = build_groups(groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
+    with _BOARD_LOCK:
+        current = _BOARD.get("payload")
+        if not (current and current.get("status") == "ready" and current.get("sectors") and _coverage_received(current) > (coverage.get("received") or 0)):
+            _BOARD["payload"] = {
+                "market": "tw",
+                "status": "ready",
+                "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                "quote_date": quote_date,
+                "quote_time": quote_time,
+                "live": False,
+                "rankings_valid": rankings_valid,
+                "rankings_provisional": rankings_provisional,
+                "coverage": coverage,
+                "data_source": coverage.get("source") or ("official_close" if quote_time == "收盤" else "mis"),
+                "total_value": total_value,
+                "notes": notes + ["族群排行已可看，大盤與期貨資料還在補。"],
+                "sectors": sectors,
+                "themes": themes,
+                "history_days": len(windows),
+                "history_dates": [window["date"] for window in windows],
+            }
+            _BOARD["status"] = "ready"
 
     all_stocks = list(stocks_by_code.values())
     up_count = sum(1 for s in all_stocks if s["change_pct"] > 0)
@@ -738,6 +788,10 @@ def choose_snapshot(current: dict | None, incoming: dict | None) -> dict | None:
     incoming_close = incoming.get("quote_time") == "收盤" and str(incoming.get("data_source") or "").startswith("official")
     if current_close and not incoming_close:
         return current
+    incoming_official = (incoming.get("coverage") or {}).get("otc_source") == "official_close"
+    current_fallback = (current.get("coverage") or {}).get("otc_source") == "mis_fallback"
+    if incoming_official and current_fallback and incoming.get("rankings_valid"):
+        return incoming
     if _coverage_received(incoming) < _coverage_received(current):
         kept = dict(current)
         notes = list(kept.get("notes") or [])
@@ -855,6 +909,10 @@ def _refresh_sectors_background() -> None:
 
 
 _RETRY = {"delay": 30.0, "next_at": 0.0}
+
+
+def _official_otc_arrived() -> None:
+    _start_refresh()
 
 
 def _schedule_missing_market_retry(payload: dict) -> None:

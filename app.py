@@ -40,6 +40,8 @@ API_FAIL_LIMIT = 20
 _AUTH_LOCK = threading.Lock()
 _LOGIN_FAILS: dict[str, list[float]] = {}
 _API_FAILS: dict[str, list[float]] = {}
+_GLOBAL_LOGIN_FAILS: list[float] = []
+THROTTLE_KEY_CAP = 1024
 _REQUESTS = threading.BoundedSemaphore(32)
 STATIC = (Path(__file__).resolve().parent / "static").resolve()
 EXTRA_HOSTS = {h.strip().lower() for h in os.environ.get("FLOWDESK_ALLOWED_HOSTS", "").split(",") if h.strip()}
@@ -60,7 +62,7 @@ SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "Cache-Control": "no-store",
 }
 
@@ -99,28 +101,60 @@ def session_valid(value: str) -> bool:
 
 
 def client_key(handler) -> str:
-    """Use the proxy-added address only when this process is the public Render bind."""
+    """Local binds ignore forwarding headers. On Render, docs say the client is the first X-Forwarded-For hop."""
     peer = handler.client_address[0] if handler.client_address else "unknown"
     if not public_bind():
         return peer
     forwarded = handler.headers.get("X-Forwarded-For") or ""
     hops = [part.strip() for part in forwarded.split(",") if part.strip()]
     if hops:
-        return hops[-1]
+        return hops[0]
     return peer
+
+
+def _trim_bucket(bucket: dict[str, list[float]]) -> None:
+    if len(bucket) <= THROTTLE_KEY_CAP:
+        return
+    oldest = sorted(bucket, key=lambda key: bucket[key][-1] if bucket[key] else 0)
+    for key in oldest[: len(bucket) - THROTTLE_KEY_CAP]:
+        bucket.pop(key, None)
 
 
 def too_many(bucket: dict[str, list[float]], key: str, limit: int) -> bool:
     now = time.time()
     with _AUTH_LOCK:
         recent = [stamp for stamp in bucket.get(key, []) if now - stamp < LOGIN_WINDOW]
-        bucket[key] = recent
+        if recent:
+            bucket[key] = recent
+        else:
+            bucket.pop(key, None)
+        _trim_bucket(bucket)
         return len(recent) >= limit
 
 
 def note_failure(bucket: dict[str, list[float]], key: str) -> None:
     with _AUTH_LOCK:
         bucket.setdefault(key, []).append(time.time())
+        _trim_bucket(bucket)
+
+
+def login_delay(key: str) -> float:
+    now = time.time()
+    with _AUTH_LOCK:
+        key_fails = [stamp for stamp in _LOGIN_FAILS.get(key, []) if now - stamp < LOGIN_WINDOW]
+        global_fails = [stamp for stamp in _GLOBAL_LOGIN_FAILS if now - stamp < LOGIN_WINDOW]
+        _GLOBAL_LOGIN_FAILS[:] = global_fails
+    # A correct password is never rejected just because other people failed.
+    steps = max(len(key_fails), min(len(global_fails), 6))
+    return min(0.25 * (2 ** max(steps - 1, 0)), 2.0) if steps else 0.0
+
+
+def note_login_failure(key: str) -> None:
+    note_failure(_LOGIN_FAILS, key)
+    with _AUTH_LOCK:
+        _GLOBAL_LOGIN_FAILS.append(time.time())
+        if len(_GLOBAL_LOGIN_FAILS) > 200:
+            del _GLOBAL_LOGIN_FAILS[:-200]
 
 
 def host_allowed(header: str | None) -> bool:
@@ -384,9 +418,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(403, "forbidden".encode("utf-8"), "text/plain; charset=utf-8")
             return
         key = client_key(self)
-        if too_many(_LOGIN_FAILS, key, LOGIN_LIMIT):
-            self.send_body(429, "嘗試次數過多，請稍後再試".encode("utf-8"), "text/plain; charset=utf-8")
-            return
+        delay = login_delay(key)
+        if delay:
+            time.sleep(delay)
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > 4096:
             self.send_body(400, "bad request".encode("utf-8"), "text/plain; charset=utf-8")
@@ -397,15 +431,21 @@ class Handler(BaseHTTPRequestHandler):
         if secrets_match(submitted, PASSWORD):
             self.send_redirect(next_url, {"Set-Cookie": self.auth_cookie(issue_session())})
         else:
-            note_failure(_LOGIN_FAILS, key)
-            time.sleep(0.4)
+            note_login_failure(key)
             self.send_redirect(f"/login?error=1&next={urllib.parse.quote(next_url, safe='')}")
 
     def _same_origin(self) -> bool:
-        origin = self.headers.get("Origin") or ""
-        if not origin:
-            return True
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if site in {"cross-site", "same-site"}:
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
         host = (self.headers.get("Host") or "").strip().lower()
+        if not origin:
+            return site in {"", "same-origin", "none"}
+        if origin.lower() == "null":
+            # Old pages sent Referrer-Policy: no-referrer, so Chrome posts Origin: null.
+            # Accept that only when the browser also says the request is same-origin.
+            return site == "same-origin"
         parsed = urllib.parse.urlsplit(origin)
         return parsed.netloc.lower() == host
 
