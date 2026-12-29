@@ -175,6 +175,16 @@ class BoardColdStartTests(unittest.TestCase):
         self.assertEqual(chosen["status"], "ready")
         self.assertEqual(chosen["generated_at"], "2026-12-29 16:31:00")
 
+    def test_official_otc_does_not_replace_fuller_fallback(self):
+        fallback = self._board("2026-12-29", 1988, 901)
+        fallback["coverage"]["otc_source"] = "mis_fallback"
+        fallback["rankings_valid"] = True
+        official = self._board("2026-12-29", 1964, 874, generated="2026-12-29 16:32:00")
+        official["coverage"]["otc_source"] = "official_close"
+        official["rankings_valid"] = True
+        chosen = tw_sectors.choose_snapshot(fallback, official)
+        self.assertEqual(chosen["coverage"]["received"], 1988)
+
     def test_complete_board_fills_missing_keys_with_null(self):
         filled = tw_sectors.complete_board({"quote_date": "2026-12-29", "status": "preliminary"})
         for key in ("up", "down", "temperature", "has_baseline", "has_institutions"):

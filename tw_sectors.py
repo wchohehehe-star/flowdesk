@@ -845,7 +845,12 @@ def choose_snapshot(current: dict | None, incoming: dict | None) -> dict | None:
         return current
     incoming_official = (incoming.get("coverage") or {}).get("otc_source") == "official_close"
     current_fallback = (current.get("coverage") or {}).get("otc_source") == "mis_fallback"
-    if incoming_official and current_fallback and incoming.get("rankings_valid"):
+    if (
+        incoming_official
+        and current_fallback
+        and incoming.get("rankings_valid")
+        and _coverage_received(incoming) >= _coverage_received(current)
+    ):
         return incoming
     if _coverage_received(incoming) == _coverage_received(current) and _board_richness(incoming) > _board_richness(current):
         return incoming
