@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import unittest
-from datetime import date
+from datetime import date, datetime
 from unittest.mock import patch
 
 import tw_data
 import tw_sectors
+from common import TW_TZ
 
 
 def _flows(code):
@@ -85,6 +86,63 @@ class InstitutionMarketTests(unittest.TestCase):
         preliminary = dict(ready, status="preliminary", generated_at="later")
         chosen = tw_sectors.choose_snapshot(ready, preliminary)
         self.assertEqual(chosen["status"], "ready")
+
+
+class _FixedDateTime(datetime):
+    current = datetime(2026, 12, 29, 16, 0, tzinfo=TW_TZ)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.current
+
+
+def _closing_board(quote_date, institutions=True):
+    return {
+        "market": "tw",
+        "status": "ready",
+        "live": False,
+        "quote_date": quote_date,
+        "quote_time": "收盤",
+        "generated_at": f"{quote_date} 16:30:00",
+        "has_institutions": institutions,
+        "coverage": {"trustworthy": True, "received": 1988, "otc_source": "official_close"},
+        "sectors": [{"name": "x"}],
+        "notes": [],
+        "up": 10,
+        "down": 4,
+        "temperature": {"score": 70, "label": "偏熱"},
+    }
+
+
+class AfterCloseReuseTests(unittest.TestCase):
+    def setUp(self):
+        tw_sectors.CACHE._items.clear()
+        tw_sectors._BOARD.update({"status": "ready", "stage": "", "progress": {}, "payload": None, "error": "", "started_at": "", "updated_at": ""})
+        tw_sectors._REFRESHING = False
+        _FixedDateTime.current = datetime(2026, 12, 29, 16, 0, tzinfo=TW_TZ)
+
+    def _serve(self, payload):
+        tw_sectors._BOARD["payload"] = payload
+        tw_sectors._BOARD["status"] = "ready"
+        with patch.object(tw_sectors, "datetime", _FixedDateTime), patch.object(tw_sectors, "_start_refresh") as refresh:
+            result = tw_sectors.get_tw_sectors()
+        return result, refresh
+
+    def test_same_day_complete_close_is_reused_after_ttl(self):
+        result, refresh = self._serve(_closing_board("2026-12-29"))
+        self.assertEqual(result["quote_date"], "2026-12-29")
+        refresh.assert_not_called()
+
+    def test_previous_day_complete_close_refreshes_but_stays_visible(self):
+        result, refresh = self._serve(_closing_board("2026-12-28"))
+        self.assertEqual(result["quote_date"], "2026-12-28")
+        self.assertTrue(result.get("refreshing"))
+        refresh.assert_called_once()
+
+    def test_same_day_missing_institutions_refreshes_after_ttl(self):
+        result, refresh = self._serve(_closing_board("2026-12-29", institutions=False))
+        self.assertEqual(result["quote_date"], "2026-12-29")
+        refresh.assert_called_once()
 
 
 if __name__ == "__main__":

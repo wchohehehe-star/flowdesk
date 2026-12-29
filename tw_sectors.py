@@ -1054,6 +1054,8 @@ def _after_close_complete(payload: dict | None) -> bool:
         return False
     if not _after_close_now():
         return False
+    if payload.get("quote_date") != datetime.now(TW_TZ).date().isoformat():
+        return False
     coverage = payload.get("coverage") or {}
     quotes_ok = bool(coverage.get("trustworthy")) and (coverage.get("otc_source") in {"official_close", "mis_fallback", None} or coverage.get("received"))
     return bool(payload.get("has_institutions") and quotes_ok and payload.get("quote_time") == "收盤")
