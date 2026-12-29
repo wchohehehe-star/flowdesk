@@ -22,6 +22,7 @@ COMPANY_CACHE = Path(__file__).resolve().parent / ".cache" / "tw_companies.json"
 SEED_DIR = Path(__file__).resolve().parent / "seed"
 SEED_COMPANIES = SEED_DIR / "tw_companies.json"
 SEED_SESSIONS = SEED_DIR / "tw_sessions"
+SEED_INDEX_CLOSES = SEED_DIR / "tw_index_closes.json"
 LISTED_MIN_UNIVERSE = 800
 OTC_MIN_UNIVERSE = 400
 COMPANY_TTL = 6 * 3600
@@ -243,6 +244,7 @@ def load_otc_institutions(day: date) -> tuple[str, dict[str, dict]]:
 
 _INST_LOCK = threading.Lock()
 _INST_KEEP: dict[str, dict] = {}
+_INST_VERSION = 0
 _INST_RETRYING: set[str] = set()
 _INST_RETRY = {"delay": 30.0, "next_at": 0.0, "day": ""}
 _INST_HOOK = None
@@ -253,36 +255,75 @@ def set_institution_hook(hook) -> None:
     _INST_HOOK = hook
 
 
-def kept_institutions(day_iso: str) -> dict[str, dict]:
+def _snapshot_from_kept(kept: dict) -> dict:
+    listed = dict(kept.get("listed") or {})
+    otc = dict(kept.get("otc") or {})
+    flows = {}
+    flows.update(listed)
+    flows.update(otc)
+    return {
+        "flows": flows,
+        "listed": listed,
+        "otc": otc,
+        "listed_ok": bool(listed),
+        "otc_ok": bool(otc),
+        "listed_date": kept.get("listed_date") or "",
+        "otc_date": kept.get("otc_date") or "",
+        "complete": bool(listed and otc),
+        "listed_count": len(listed),
+        "otc_count": len(otc),
+        "version": int(kept.get("version") or 0),
+    }
+
+
+def institution_snapshot(day_iso: str) -> dict:
+    """Flows and per-market status from one locked read."""
     with _INST_LOCK:
-        kept = _INST_KEEP.get(day_iso) or {}
-        found: dict[str, dict] = {}
-        if kept.get("listed"):
-            found.update(kept["listed"])
-        if kept.get("otc"):
-            found.update(kept["otc"])
-        return found
+        return _snapshot_from_kept(_INST_KEEP.get(day_iso) or {})
+
+
+def institution_notes(snapshot: dict) -> list[str]:
+    notes = []
+    if snapshot.get("complete"):
+        return notes
+    missing = []
+    if not snapshot.get("listed_ok"):
+        missing.append("上市")
+    if not snapshot.get("otc_ok"):
+        missing.append("上櫃")
+    if missing:
+        notes.append("法人資料不完整，缺" + "、".join(missing) + "。缺的市場不當成零，族群法人合計先不顯示。")
+    return notes
+
+
+def kept_institutions(day_iso: str) -> dict[str, dict]:
+    return dict(institution_snapshot(day_iso)["flows"])
 
 
 def institution_status(day_iso: str) -> dict:
-    with _INST_LOCK:
-        kept = _INST_KEEP.get(day_iso) or {}
-        return {
-            "listed_ok": bool(kept.get("listed")),
-            "otc_ok": bool(kept.get("otc")),
-            "listed_date": kept.get("listed_date") or "",
-            "otc_date": kept.get("otc_date") or "",
-            "complete": bool(kept.get("listed") and kept.get("otc")),
-        }
+    snapshot = institution_snapshot(day_iso)
+    return {
+        "listed_ok": snapshot["listed_ok"],
+        "otc_ok": snapshot["otc_ok"],
+        "listed_date": snapshot["listed_date"],
+        "otc_date": snapshot["otc_date"],
+        "complete": snapshot["complete"],
+        "listed_count": snapshot["listed_count"],
+        "otc_count": snapshot["otc_count"],
+        "version": snapshot["version"],
+    }
 
 
 def _remember_institutions(day_iso: str, market: str, inst_date: str, flows: dict) -> None:
     if inst_date != day_iso or not flows:
         return
+    global _INST_VERSION
     with _INST_LOCK:
         slot = _INST_KEEP.setdefault(day_iso, {})
         slot[market] = dict(flows)
         slot[f"{market}_date"] = inst_date
+        _INST_VERSION += 1
+        slot["version"] = _INST_VERSION
 
 
 def _fetch_institution_market(day_iso: str, market: str) -> tuple[dict, str]:
@@ -352,22 +393,21 @@ def retry_missing_institutions(day_iso: str) -> None:
 
 def load_institutions(day_iso: str) -> tuple[dict[str, dict], list[str]]:
     """Listed and OTC institutional flows for one day. Validated markets are kept."""
-    found: dict[str, dict] = {}
+    snapshot = institution_snapshot(day_iso)
     notes = []
-    status = institution_status(day_iso)
-    for market, ok in (("listed", status["listed_ok"]), ("otc", status["otc_ok"])):
+    for market, ok in (("listed", snapshot["listed_ok"]), ("otc", snapshot["otc_ok"])):
         if ok:
-            with _INST_LOCK:
-                found.update((_INST_KEEP.get(day_iso) or {}).get(market) or {})
             continue
         flows, note = _fetch_institution_market(day_iso, market)
-        if flows:
-            found.update(flows)
-        elif note:
+        if not flows and note:
             notes.append(note)
-    if not institution_status(day_iso)["complete"]:
+    snapshot = institution_snapshot(day_iso)
+    if not snapshot["complete"]:
         retry_missing_institutions(day_iso)
-    return found, notes
+        notes = institution_notes(snapshot) or notes
+    else:
+        notes = []
+    return dict(snapshot["flows"]), notes
 
 
 def load_inst_streaks(end_iso: str, target_days: int = 5) -> dict[str, dict]:
@@ -1672,50 +1712,130 @@ def load_themes() -> dict:
     return {"as_of": as_of, "themes": themes}
 
 
-def load_twii_closes() -> list[dict]:
-    """Daily TAIEX closes, oldest first."""
-    url = "https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII?range=1y&interval=1d"
-    result = fetch_json(url, timeout=15)["chart"]["result"][0]
-    quote = result["indicators"]["quote"][0]
+def _read_index_seed() -> dict:
+    if not SEED_INDEX_CLOSES.exists():
+        return {}
+    try:
+        payload = json.loads(SEED_INDEX_CLOSES.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _seed_index_rows(market: str) -> list[dict]:
     rows = []
-    for stamp, close in zip(result["timestamp"], quote["close"]):
-        if close is None:
-            continue
-        day = datetime.fromtimestamp(stamp, TW_TZ).date().isoformat()
-        rows.append({"date": day, "close": float(close)})
+    for item in _read_index_seed().get(market) or []:
+        day = str(item.get("date") or "")
+        close = parse_number(item.get("close"))
+        if day and close > 0:
+            rows.append({"date": day, "close": close})
+    rows.sort(key=lambda row: row["date"])
+    return rows
+
+
+def _merge_index_rows(base: list[dict], incoming: list[dict]) -> list[dict]:
+    found = {row["date"]: row["close"] for row in base}
+    for row in incoming:
+        if row.get("date") and row.get("close"):
+            found[row["date"]] = row["close"]
+    return [{"date": day, "close": found[day]} for day in sorted(found)]
+
+
+def _months_from(start_iso: str, today: date) -> list[date]:
+    if start_iso:
+        start = date.fromisoformat(start_iso).replace(day=1)
+    else:
+        start = today.replace(day=1)
+        for _ in range(8):
+            month = start.month - 1 or 12
+            year = start.year if start.month > 1 else start.year - 1
+            start = date(year, month, 1)
+    months = []
+    cursor = start
+    end = today.replace(day=1)
+    while cursor <= end:
+        months.append(cursor)
+        month = cursor.month + 1
+        year = cursor.year + (1 if month == 13 else 0)
+        cursor = date(year, 1 if month == 13 else month, 1)
+    return months
+
+
+def _fetch_twse_index_month(month: date) -> list[dict]:
+    url = (
+        "https://www.twse.com.tw/indicesReport/MI_5MINS_HIST"
+        f"?response=json&date={month.strftime('%Y%m%d')}"
+    )
+    payload = fetch_json(url, timeout=20)
+    if payload.get("stat") != "OK":
+        raise RuntimeError(payload.get("stat") or "加權指數月資料尚未公布")
+    rows = []
+    for raw in payload.get("data") or []:
+        day = roc_to_iso(str(raw[0]))
+        close = parse_number(raw[4] if len(raw) > 4 else 0)
+        if day and close > 0:
+            rows.append({"date": day, "close": close})
+    return rows
+
+
+def _fetch_tpex_index_month(month: date) -> list[dict]:
+    roc = f"{month.year - 1911}/{month.month:02d}/01"
+    url = (
+        "https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_index/"
+        f"st41_result.php?l=zh-tw&d={roc}&o=json"
+    )
+    payload = fetch_json(url, timeout=20)
+    rows = []
+    for table in payload.get("tables") or []:
+        for item in table.get("data") or []:
+            if not item:
+                continue
+            day = roc_to_iso(str(item[0]))
+            close = parse_number(item[4] if len(item) > 4 else 0)
+            if day and close > 0:
+                rows.append({"date": day, "close": close})
+    return rows
+
+
+def load_twii_closes() -> list[dict]:
+    """Daily TAIEX closes, oldest first. Seed covers history; only newer months are fetched."""
+    rows = _seed_index_rows("tw")
+    today = datetime.now(TW_TZ).date()
+    if rows and rows[-1]["date"] >= today.isoformat() and len(rows) >= 60:
+        return rows
+    start = rows[-1]["date"] if rows else ""
+    fetched = []
+    errors = []
+    for month in _months_from(start, today):
+        try:
+            fetched.extend(_fetch_twse_index_month(month))
+        except NETWORK_ERRORS as exc:
+            errors.append(str(exc))
+    if fetched:
+        rows = _merge_index_rows(rows, fetched)
     if len(rows) < 60:
-        raise RuntimeError("加權指數日線不夠，算不出均線")
+        detail = errors[-1] if errors else "沒有可用的加權指數日線"
+        raise RuntimeError(f"加權指數日線不夠，算不出均線（{detail}）")
     return rows
 
 
 def load_otc_closes() -> list[dict]:
-    """Daily TPEx index closes, oldest first."""
+    """Daily TPEx index closes, oldest first. Seed covers history; only newer months are fetched."""
+    rows = _seed_index_rows("otc")
     today = datetime.now(TW_TZ).date()
-    rows = []
-    seen = set()
-    for back in range(8, -1, -1):
-        month = today.month - back
-        year = today.year
-        while month <= 0:
-            month += 12
-            year -= 1
-        roc = f"{year - 1911}/{month:02d}/01"
-        url = (
-            "https://www.tpex.org.tw/web/stock/aftertrading/daily_trading_index/"
-            f"st41_result.php?l=zh-tw&d={roc}&o=json"
-        )
-        payload = fetch_json(url, timeout=20)
-        for table in payload.get("tables") or []:
-            for item in table.get("data") or []:
-                if not item:
-                    continue
-                day = roc_to_iso(str(item[0]))
-                close = parse_number(item[4] if len(item) > 4 else 0)
-                if day in seen or close <= 0:
-                    continue
-                seen.add(day)
-                rows.append({"date": day, "close": close})
-    rows.sort(key=lambda row: row["date"])
+    if rows and rows[-1]["date"] >= today.isoformat() and len(rows) >= 60:
+        return rows
+    start = rows[-1]["date"] if rows else ""
+    fetched = []
+    errors = []
+    for month in _months_from(start, today):
+        try:
+            fetched.extend(_fetch_tpex_index_month(month))
+        except NETWORK_ERRORS as exc:
+            errors.append(str(exc))
+    if fetched:
+        rows = _merge_index_rows(rows, fetched)
     if len(rows) < 60:
-        raise RuntimeError("櫃買指數日線不夠，算不出均線")
+        detail = errors[-1] if errors else "沒有可用的櫃買指數日線"
+        raise RuntimeError(f"櫃買指數日線不夠，算不出均線（{detail}）")
     return rows

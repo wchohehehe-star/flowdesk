@@ -90,6 +90,7 @@ class RefreshMergeTests(unittest.TestCase):
         CACHE._items.clear()
         tw_sectors._BOARD.update({"status": "idle", "stage": "", "progress": {}, "payload": None, "error": "", "started_at": "", "updated_at": ""})
         tw_sectors._REFRESHING = False
+        tw_sectors._SECTION_JOB.update({"running": False, "delay": 15.0, "next_at": 0.0, "quote_date": ""})
         tw_sectors._LAST_BUILD.clear()
         tw_sectors._POSITION_KEEP.update({"date": "", "position": None, "as_of": ""})
         tw_data._INST_KEEP.clear()
