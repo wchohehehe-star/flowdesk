@@ -110,6 +110,51 @@ function response(payload, ok) {
     console.log("no-duplicate ok", pending);
     return;
   }
+  if (scenario === "home-to-tw" || scenario === "tw-to-home" || scenario === "home-to-brokers") {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    let boardCalls = 0;
+    const env = createEnv({
+      appPath,
+      storage: { flowdesk_last_snapshot_v1: JSON.stringify({ tw: board("2026-12-29 18:22:00") }) },
+      fetchImpl: (url) => {
+        if (String(url).includes("/brokers/")) {
+          return response({ generated_at: "2026-12-29 20:46:00", pairs: [], status: "ready" });
+        }
+        boardCalls += 1;
+        if (scenario === "tw-to-home" && boardCalls === 1) {
+          return response(board("2026-12-29 20:46:00", { live: true }));
+        }
+        return gate.then(() => response(board("2026-12-29 20:47:00", { live: true })));
+      },
+    });
+    await env.flush();
+    if (scenario === "tw-to-home") {
+      env.context.show("tw");
+      env.context.load("tw");
+      await env.flush();
+      if (!env.refreshDisabled()) throw new Error("tw load did not disable refresh");
+      env.context.show("home");
+    } else {
+      if (!env.refreshDisabled()) throw new Error("home load did not disable refresh");
+      env.context.show(scenario === "home-to-tw" ? "tw" : "brokers");
+    }
+    await env.flush();
+    if (scenario === "home-to-brokers" && env.refreshDisabled()) {
+      throw new Error("brokers kept refresh disabled while only the board was loading");
+    }
+    if (scenario !== "home-to-brokers" && !env.refreshDisabled()) {
+      throw new Error("visible board view enabled refresh while its load was in flight");
+    }
+    release();
+    await env.flush();
+    if (env.refreshDisabled()) throw new Error(scenario + " left refresh disabled");
+    if (env.context.__state.view !== "brokers" && env.liveHidden()) {
+      throw new Error(scenario + " did not refresh the live badge");
+    }
+    console.log(scenario + " ok");
+    return;
+  }
   if (scenario === "final-stops") {
     const env = createEnv({
       appPath,
@@ -155,6 +200,15 @@ class HomeRefreshTests(unittest.TestCase):
 
     def test_final_data_stops_polling(self):
         self.assertIn("final-stops ok", self.run_scenario("final-stops"))
+
+    def test_home_to_tw_mid_load_reenables_refresh(self):
+        self.assertIn("home-to-tw ok", self.run_scenario("home-to-tw"))
+
+    def test_tw_to_home_mid_load_reenables_refresh(self):
+        self.assertIn("tw-to-home ok", self.run_scenario("tw-to-home"))
+
+    def test_home_to_brokers_mid_load_reenables_refresh(self):
+        self.assertIn("home-to-brokers ok", self.run_scenario("home-to-brokers"))
 
 
 if __name__ == "__main__":

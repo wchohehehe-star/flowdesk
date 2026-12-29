@@ -1605,12 +1605,22 @@ function renderLive() {
   badge.textContent = live ? `盤中 · 資料時間 ${data.generated_at.slice(11, 16)}` : "";
 }
 
+function syncRefreshButton() {
+  const view = state.view;
+  const loading = view === "home" || view === "tw"
+    ? state.loading.tw
+    : view === "watch"
+      ? state.loading.tw || state.loading.us
+      : state.loading[view];
+  $("#refresh").disabled = Boolean(loading);
+}
+
 async function load(view, quiet = false) {
   const board = view === "home" || view === "tw";
   const loadingKey = board ? "tw" : view;
   if (state.loading[loadingKey]) return;
   state.loading[loadingKey] = true;
-  if (view === state.view) $("#refresh").disabled = true;
+  syncRefreshButton();
   const previous = board ? (state.data.home || state.data.tw) : state.data[view];
   if (!quiet && view === state.view) {
     $("#status").textContent = (board ? state.stale.home || state.stale.tw : state.stale[view])
@@ -1669,15 +1679,14 @@ async function load(view, quiet = false) {
     if (board) scheduleBoardPoll(view, true);
   } finally {
     state.loading[loadingKey] = false;
-    if (view === state.view) {
-      $("#refresh").disabled = false;
-      renderLive();
-    }
+    syncRefreshButton();
+    renderLive();
   }
 }
 
 function show(view) {
   state.view = view;
+  syncRefreshButton();
   for (const tab of document.querySelectorAll(".tab")) tab.classList.toggle("active", tab.dataset.view === view);
   for (const name of ["home", "tw", "us", "screen", "brokers", "watch"]) $(`#view-${name}`).hidden = name !== view;
   if (view === "brokers") {

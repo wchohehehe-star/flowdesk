@@ -79,6 +79,8 @@ function createEnv(options) {
     fetches,
     timers,
     status() { return document.querySelector("#status").textContent; },
+    refreshDisabled() { return Boolean(document.querySelector("#refresh").disabled); },
+    liveHidden() { return Boolean(document.querySelector("#live").hidden); },
     pendingTimers() { return timers.filter((timer) => !timer.cleared); },
     async flush() {
       await Promise.resolve();
