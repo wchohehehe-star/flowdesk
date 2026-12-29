@@ -3,6 +3,32 @@ const $ = (selector) => document.querySelector(selector);
 const ENDPOINTS = { tw: "/api/tw/sectors", us: "/api/us/sectors", screen: "/api/flow" };
 const SIGNAL_LABEL = { inflow: "資金移入", outflow: "資金移出", neutral: "持平" };
 
+function daysOld(stamp) {
+  if (!stamp) return null;
+  const day = String(stamp).slice(0, 10);
+  const then = Date.parse(`${day}T00:00:00+08:00`);
+  if (!Number.isFinite(then)) return null;
+  return Math.floor((Date.now() - then) / 86400000);
+}
+
+function datedLabel(stamp, prefix) {
+  if (!stamp) return `${prefix}日期未標示`;
+  const day = String(stamp).slice(0, 10);
+  const age = daysOld(day);
+  return age != null && age >= 3 ? `${prefix} ${day}（已 ${age} 天，資料偏舊）` : `${prefix} ${day}`;
+}
+
+function twBadgeLabel(sector, data) {
+  const signal = twSignal(sector, data);
+  if (signal !== "neutral") return SIGNAL_LABEL[signal];
+  const delta = twDelta(sector, data);
+  const threshold = 0.2 * twDays(data);
+  if (delta == null) return "比重持平";
+  if (delta >= threshold) return "比重增加";
+  if (delta <= -threshold) return "比重減少";
+  return "比重持平";
+}
+
 const state = {
   view: "tw",
   data: {},
@@ -682,9 +708,9 @@ function renderTw() {
   if (!data.has_baseline && days === 1) {
     $("#tw-explain").textContent = "前一交易日資料暫缺，長條先看加權漲跌。往右是上漲，往左是下跌。點一列看股票。";
   } else if (useThemes) {
-    $("#tw-explain").textContent = `長條是這個主題的成交金額比重，比${span}多了或少了幾個百分點。往右、紅色是資金移入；往左、綠色是資金移出。主題可以重疊，所以比重加總會超過 100%。點一列看股票。`;
+    $("#tw-explain").textContent = `長條是這個主題的成交金額比重，比${span}多了或少了幾個百分點。這是成交比重變化，不是實際資金流入流出，也不是買賣訊號。主題可以重疊，所以比重加總會超過 100%。${datedLabel(data.theme_as_of, "主題成員資料日")}。點一列看股票。`;
   } else {
-    $("#tw-explain").textContent = `長條是這個產業的成交金額比重，比${span}多了或少了幾個百分點。往右、紅色是資金移入；往左、綠色是資金移出。點一列看股票。`;
+    $("#tw-explain").textContent = `長條是這個產業的成交金額比重，比${span}多了或少了幾個百分點。這是成交比重變化，不是實際資金流入流出，也不是買賣訊號。點一列看股票。`;
   }
   const recent = sustainedInflow(useThemes ? themes : data.sectors, data);
   const hint = $("#tw-hint");
@@ -782,7 +808,7 @@ function renderTwDetail(sector, data) {
   const delta = twDelta(sector, data);
   const path = (sector.share_path || []).slice(0, days);
   const thenShare = path.length ? path[path.length - 1] : sector.share_prev;
-  head.append(el("h2", "", sector.name), el("span", `badge ${twSignal(sector, data)}`, SIGNAL_LABEL[twSignal(sector, data)]));
+  head.append(el("h2", "", sector.name), el("span", `badge ${twSignal(sector, data)}`, twBadgeLabel(sector, data)));
   if (sector.leader) head.append(el("span", "leader-tag", leaderLabel(sector)));
   box.append(head);
 
@@ -798,7 +824,7 @@ function renderTwDetail(sector, data) {
     stat("三大法人", sector.inst_value == null ? "收盤後" : money(sector.inst_value), tone(sector.inst_value))
   );
   box.append(metrics);
-  box.append(el("p", "explain", "買盤位置：價格落在今天最高與最低之間的哪裡，+100 是收在最高、-100 是收在最低，用成交金額加權。這不是收盤價預估。"));
+  box.append(el("p", "explain", "比重變化的單位是百分點，畫面上寫成「點」。資金移入要同時符合比重增加、而且加權價格上漲；資金移出要同時符合比重減少、而且加權價格下跌。只看到比重往一邊走、價格沒有同向時，標籤會改寫成比重增加或比重減少，不再寫持平。買盤位置：價格落在今天最高與最低之間的哪裡，+100 是收在最高、-100 是收在最低，用成交金額加權。這不是收盤價預估，也不是買賣訊號。"));
   const spark = renderSpark([...path].reverse(), sector.share, data.quote_date);
   if (spark) {
     box.append(el("p", "explain", `近 ${days} 日成交比重。最後一點是今天到目前為止的比重。`));
@@ -884,13 +910,13 @@ function renderUs() {
   const bench = data.benchmark;
   $("#headline").textContent = `美股資料到 ${data.last_day}（美東），${data.live ? "盤中，按重新整理才更新" : "目前休市"}。以 SPY 當大盤比較。`;
   $("#us-explain").textContent = useFine
-    ? `長條是近 ${w} 日資金流強度：收在高檔的量多就往右，收在低檔的量多就往左。細分產業用較窄的產業 ETF，同一檔股票可以出現在不只一組。點一列看成分股。`
-    : `長條是近 ${w} 日資金流強度：收在高檔的量多就往右，收在低檔的量多就往左。大類是原本的產業 ETF。點一列看成分股。`;
+    ? `長條是近 ${w} 日 Chaikin 資金流強度，範圍 -1 到 +1，沒有金額單位。它用收盤落在當日高低點的位置乘上成交量，是量價代理，不是實際資金流入流出，也不是買賣訊號。細分產業用較窄的產業 ETF。點一列看成分股。`
+    : `長條是近 ${w} 日 Chaikin 資金流強度，範圍 -1 到 +1，沒有金額單位。它用收盤落在當日高低點的位置乘上成交量，是量價代理，不是實際資金流入流出，也不是買賣訊號。大類是原本的產業 ETF。點一列看成分股。`;
   renderTemp($("#us-temp"), data.temperature);
   $("#us-stats").replaceChildren(
     stat("資料日（美東）", data.last_day || "—"),
     stat(`SPY ${w} 日`, signed(bench[`ret${w}`], 2, "%"), tone(bench[`ret${w}`])),
-    stat(`SPY ${w} 日資金流`, signed(bench[`cmf${w}`], 2), tone(bench[`cmf${w}`])),
+    stat(`SPY ${w} 日資金流強度`, `${signed(bench[`cmf${w}`], 2)}（-1 到 +1）`, tone(bench[`cmf${w}`])),
     stat("狀態", data.live ? "盤中" : "休市")
   );
 
@@ -907,7 +933,7 @@ function renderUs() {
       sector,
       name: sector.label || sector.name,
       value: sector[`cmf${w}`],
-      label: signed(sector[`cmf${w}`], 2),
+      label: `${signed(sector[`cmf${w}`], 2)}`,
     })),
     key,
     (row) => row.sector.symbol,
@@ -918,12 +944,12 @@ function renderUs() {
     sectors,
     (s) => Math.max((s[`dollars${w}`] || 0) / 1e9 / w, 0.5),
     (s) => heat(s[`cmf${w}`], 0.25),
-    (s) => [s.symbol, `資金流 ${signed(s[`cmf${w}`], 2)}`, `漲跌 ${signed(s[`ret${w}`], 2, "%")}`, s.share == null ? "" : `相對 SPY 成交 ${s.share.toFixed(1)}%`],
+    (s) => [s.symbol, `資金流強度 ${signed(s[`cmf${w}`], 2)}（-1到+1）`, `漲跌 ${signed(s[`ret${w}`], 2, "%")}`, s.share == null ? "" : `相對 SPY 成交 ${s.share.toFixed(1)}%`],
     key,
     (s) => s.symbol,
     pick
   );
-  const describe = (s) => `${s.symbol} · 資金流 ${signed(s[`cmf${w}`], 2)} · ${signed(s[`ret${w}`], 2, "%")}`;
+  const describe = (s) => `${s.symbol} · 資金流強度 ${signed(s[`cmf${w}`], 2)}（-1到+1） · ${signed(s[`ret${w}`], 2, "%")}`;
   renderFlowList($("#us-in"), sectors.filter((s) => usSignal(s, w) === "inflow").slice(0, 6), describe, pick);
   renderFlowList(
     $("#us-out"),
@@ -940,7 +966,10 @@ function renderUs() {
 function renderUsDetail(sector, w) {
   const box = $("#us-detail");
   box.replaceChildren();
-  if (!sector) return;
+  if (!sector) {
+    box.append(el("p", "muted", "目前沒有可顯示的美股族群明細。可能是這次沒讀到產業 ETF 資料。"));
+    return;
+  }
   const days = w || state.usWindow;
   const signal = usSignal(sector, days);
   const head = el("div", "detail-head");
@@ -952,13 +981,14 @@ function renderUsDetail(sector, w) {
   const metrics = el("div", "metrics");
   metrics.append(
     stat(`近 ${days} 日漲跌`, signed(sector[`ret${days}`], 2, "%"), tone(sector[`ret${days}`])),
-    stat(`近 ${days} 日資金流`, signed(sector[`cmf${days}`], 2), tone(sector[`cmf${days}`])),
+    stat(`近 ${days} 日資金流強度`, `${signed(sector[`cmf${days}`], 2)}（-1 到 +1）`, tone(sector[`cmf${days}`])),
     stat("相對 SPY 成交", sector.share == null ? "—" : `${sector.share.toFixed(2)}%`),
     stat("成交比重變化", delta == null ? "—" : `${signed(delta, 2)} 點`, tone(delta)),
     stat("20 日比大盤", signed(sector.rs20, 2, " 點"), tone(sector.rs20)),
     stat("今日量比", sector.rvol == null ? "—" : `${sector.rvol.toFixed(2)} 倍`)
   );
   box.append(metrics);
+  box.append(el("p", "explain", "資金流強度是 Chaikin Money Flow：每天收盤落在高低區間的位置，乘上成交量再平均，結果在 -1 到 +1。正值代表收在高檔的量較多。這是量價代理，不是實際資金流入流出，也不是買賣訊號。"));
   const spark = renderSpark(sector.cmf_path, null, sector.symbol);
   if (spark) {
     box.append(el("p", "explain", "近 10 日每天的收盤位置。正的代表收在當日高檔，負的代表收在低檔。這不是收盤價預估。"));
@@ -1003,7 +1033,7 @@ function renderUsDetail(sector, w) {
         { label: "1 日", num: true, tone: (s) => s.ret1, render: (s) => signed(s.ret1, 2, "%") },
         { label: `近 ${days} 日`, num: true, tone: (s) => s[`ret${days}`], render: (s) => signed(s[`ret${days}`], 2, "%") },
         { label: "20 日", num: true, tone: (s) => s.ret20, render: (s) => signed(s.ret20, 2, "%") },
-        { label: `近 ${days} 日資金流`, num: true, tone: (s) => s[`cmf${days}`], render: (s) => signed(s[`cmf${days}`], 2) },
+        { label: `近 ${days} 日資金流強度`, num: true, tone: (s) => s[`cmf${days}`], render: (s) => `${signed(s[`cmf${days}`], 2)}` },
         { label: "20 日比大盤", num: true, tone: (s) => s.rs20, render: (s) => signed(s.rs20, 2) },
         { label: "量比", num: true, render: (s) => (s.rvol == null ? "—" : s.rvol.toFixed(2)) },
       ],
@@ -1108,12 +1138,12 @@ function renderBrokerMonitor(data) {
   const supportLine = followable.length
     ? `可以跟的支撐：${followable.map((row) => `${row.code} ${row.support} 元（${row.support_kind}）`).join("、")}。跌破這次低點就不要再跟。`
     : "目前沒有可以跟的配對。";
-  $("#headline").textContent = `黃金配對監控（已累積掃描 ${data.scanned_stocks} 檔中型股，追蹤 ${data.total_pairs} 組配對）：目前有 ${data.active_count} 組可以跟。${supportLine}`;
+  $("#headline").textContent = `黃金配對監控（已累積掃描 ${data.scanned_stocks} 檔中型股，追蹤 ${data.total_pairs} 組配對）：目前有 ${data.active_count} 組可以跟。${datedLabel(data.list_updated_at, "分點名單資料日")}。${supportLine}`;
   $("#broker-stats").replaceChildren(
     stat("累積已掃", `${data.scanned_stocks} 檔`),
     stat("黃金配對", `${data.total_pairs} 組`),
     stat("開始買入", `${data.active_count} 組`),
-    stat("名單更新", data.list_updated_at ? data.list_updated_at.slice(0, 10) : "—")
+    stat("名單更新", data.list_updated_at ? datedLabel(data.list_updated_at, "").trim() : "—")
   );
   $("#broker-table").replaceChildren(
     table(
@@ -1288,7 +1318,7 @@ function findWatchedStock(code) {
           group: `${sector.label}（${sector.symbol}）`,
           price: hit.price == null ? "—" : `$${hit.price}`,
           change: hit.ret1,
-          extra: `5日資金流 ${signed(hit.cmf5, 2)} · 20日比大盤 ${signed(hit.rs20, 2)}`,
+          extra: `5日資金流強度 ${signed(hit.cmf5, 2)}（-1到+1） · 20日比大盤 ${signed(hit.rs20, 2)}`,
         };
       }
     }
