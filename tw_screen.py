@@ -10,6 +10,7 @@ from tw_data import (
     latest_margin_day,
     load_inst_streaks,
     load_institutions,
+    institution_snapshot,
     load_listed,
     load_listed_institutions,
     load_margin_history,
@@ -259,7 +260,8 @@ def build_margin_watch() -> tuple[list[dict], str | None, str]:
     if not session:
         return [], margin_date, "融資已公布，但這天的成交資料讀不到，無法計算占成交比例。"
     history = load_margin_history(margin_date, 20)
-    institutions, _notes = load_institutions(margin_date)
+    load_institutions(margin_date)
+    institutions = dict(institution_snapshot(margin_date).get("flows") or {})
     themes = _theme_names()
     changes = {}
     try:

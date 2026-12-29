@@ -244,6 +244,7 @@ def load_otc_institutions(day: date) -> tuple[str, dict[str, dict]]:
 
 _INST_LOCK = threading.Lock()
 _INST_KEEP: dict[str, dict] = {}
+_INST_VERSION = 0
 _INST_RETRYING: set[str] = set()
 _INST_RETRY = {"delay": 30.0, "next_at": 0.0, "day": ""}
 _INST_HOOK = None
@@ -254,36 +255,75 @@ def set_institution_hook(hook) -> None:
     _INST_HOOK = hook
 
 
-def kept_institutions(day_iso: str) -> dict[str, dict]:
+def _snapshot_from_kept(kept: dict) -> dict:
+    listed = dict(kept.get("listed") or {})
+    otc = dict(kept.get("otc") or {})
+    flows = {}
+    flows.update(listed)
+    flows.update(otc)
+    return {
+        "flows": flows,
+        "listed": listed,
+        "otc": otc,
+        "listed_ok": bool(listed),
+        "otc_ok": bool(otc),
+        "listed_date": kept.get("listed_date") or "",
+        "otc_date": kept.get("otc_date") or "",
+        "complete": bool(listed and otc),
+        "listed_count": len(listed),
+        "otc_count": len(otc),
+        "version": int(kept.get("version") or 0),
+    }
+
+
+def institution_snapshot(day_iso: str) -> dict:
+    """Flows and per-market status from one locked read."""
     with _INST_LOCK:
-        kept = _INST_KEEP.get(day_iso) or {}
-        found: dict[str, dict] = {}
-        if kept.get("listed"):
-            found.update(kept["listed"])
-        if kept.get("otc"):
-            found.update(kept["otc"])
-        return found
+        return _snapshot_from_kept(_INST_KEEP.get(day_iso) or {})
+
+
+def institution_notes(snapshot: dict) -> list[str]:
+    notes = []
+    if snapshot.get("complete"):
+        return notes
+    missing = []
+    if not snapshot.get("listed_ok"):
+        missing.append("上市")
+    if not snapshot.get("otc_ok"):
+        missing.append("上櫃")
+    if missing:
+        notes.append("法人資料不完整，缺" + "、".join(missing) + "。缺的市場不當成零，族群法人合計先不顯示。")
+    return notes
+
+
+def kept_institutions(day_iso: str) -> dict[str, dict]:
+    return dict(institution_snapshot(day_iso)["flows"])
 
 
 def institution_status(day_iso: str) -> dict:
-    with _INST_LOCK:
-        kept = _INST_KEEP.get(day_iso) or {}
-        return {
-            "listed_ok": bool(kept.get("listed")),
-            "otc_ok": bool(kept.get("otc")),
-            "listed_date": kept.get("listed_date") or "",
-            "otc_date": kept.get("otc_date") or "",
-            "complete": bool(kept.get("listed") and kept.get("otc")),
-        }
+    snapshot = institution_snapshot(day_iso)
+    return {
+        "listed_ok": snapshot["listed_ok"],
+        "otc_ok": snapshot["otc_ok"],
+        "listed_date": snapshot["listed_date"],
+        "otc_date": snapshot["otc_date"],
+        "complete": snapshot["complete"],
+        "listed_count": snapshot["listed_count"],
+        "otc_count": snapshot["otc_count"],
+        "version": snapshot["version"],
+    }
 
 
 def _remember_institutions(day_iso: str, market: str, inst_date: str, flows: dict) -> None:
     if inst_date != day_iso or not flows:
         return
+    global _INST_VERSION
     with _INST_LOCK:
         slot = _INST_KEEP.setdefault(day_iso, {})
         slot[market] = dict(flows)
         slot[f"{market}_date"] = inst_date
+        _INST_VERSION += 1
+        slot["version"] = _INST_VERSION
 
 
 def _fetch_institution_market(day_iso: str, market: str) -> tuple[dict, str]:
@@ -353,22 +393,21 @@ def retry_missing_institutions(day_iso: str) -> None:
 
 def load_institutions(day_iso: str) -> tuple[dict[str, dict], list[str]]:
     """Listed and OTC institutional flows for one day. Validated markets are kept."""
-    found: dict[str, dict] = {}
+    snapshot = institution_snapshot(day_iso)
     notes = []
-    status = institution_status(day_iso)
-    for market, ok in (("listed", status["listed_ok"]), ("otc", status["otc_ok"])):
+    for market, ok in (("listed", snapshot["listed_ok"]), ("otc", snapshot["otc_ok"])):
         if ok:
-            with _INST_LOCK:
-                found.update((_INST_KEEP.get(day_iso) or {}).get(market) or {})
             continue
         flows, note = _fetch_institution_market(day_iso, market)
-        if flows:
-            found.update(flows)
-        elif note:
+        if not flows and note:
             notes.append(note)
-    if not institution_status(day_iso)["complete"]:
+    snapshot = institution_snapshot(day_iso)
+    if not snapshot["complete"]:
         retry_missing_institutions(day_iso)
-    return found, notes
+        notes = institution_notes(snapshot) or notes
+    else:
+        notes = []
+    return dict(snapshot["flows"]), notes
 
 
 def load_inst_streaks(end_iso: str, target_days: int = 5) -> dict[str, dict]:

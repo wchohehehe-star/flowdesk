@@ -14,7 +14,8 @@ from tw_data import (
     fetch_mis_payload,
     get_companies,
     load_institutions,
-    institution_status,
+    institution_snapshot,
+    institution_notes,
     load_live_quotes,
 )
 from tw_screen import build_report, get_report
@@ -98,7 +99,7 @@ def _tw_channel(code: str, companies: dict[str, dict]) -> str | None:
     return None
 
 
-def _lookup_tw(code: str, companies: dict[str, dict], live_quotes: dict[str, dict], institutions: dict[str, dict], screen_rows: dict[str, dict], inst_date_for_lookup: str = "") -> dict:
+def _lookup_tw(code: str, companies: dict[str, dict], live_quotes: dict[str, dict], institutions: dict[str, dict], screen_rows: dict[str, dict], inst_date_for_lookup: str = "", inst_snapshot: dict | None = None) -> dict:
     channel = _tw_channel(code, companies)
     if not channel:
         return {"symbol": code, "available": False, "reason": "代號格式不支援"}
@@ -140,7 +141,7 @@ def _lookup_tw(code: str, companies: dict[str, dict], live_quotes: dict[str, dic
     info = companies.get(code) or {}
     market_ok = True
     if inst_date_for_lookup:
-        state = institution_status(inst_date_for_lookup)
+        state = inst_snapshot or institution_snapshot(inst_date_for_lookup)
         market_ok = state["listed_ok"] if (info.get("ex") == "tse" or channel.startswith("tse_")) else state["otc_ok"]
         if not market_ok:
             inst = None
@@ -272,8 +273,12 @@ def build_data_snapshot(symbols: list[str]) -> dict:
     inst_date = screen.get("inst_date") or screen.get("quote_date")
     institutions = {}
     inst_notes = []
+    inst_snapshot = None
     if inst_date:
-        institutions, inst_notes = load_institutions(inst_date)
+        load_institutions(inst_date)
+        inst_snapshot = institution_snapshot(inst_date)
+        institutions = dict(inst_snapshot.get("flows") or {})
+        inst_notes = institution_notes(inst_snapshot)
     screen_rows = {}
     for key in ("suitable", "hot", "streaks", "caution"):
         for row in screen.get(key) or []:
@@ -284,7 +289,7 @@ def build_data_snapshot(symbols: list[str]) -> dict:
         if tw.get("status") == "loading" and not live_quotes:
             lookups[symbol] = {"symbol": symbol, "available": False, "reason": "行情還在讀取"}
         elif TW_SYMBOL.match(symbol) or symbol[:1].isdigit():
-            lookups[symbol] = _lookup_tw(symbol, companies, live_quotes, institutions, screen_rows, inst_date or "")
+            lookups[symbol] = _lookup_tw(symbol, companies, live_quotes, institutions, screen_rows, inst_date or "", inst_snapshot)
         elif US_SYMBOL.match(symbol):
             lookups[symbol] = _lookup_us(symbol)
         else:

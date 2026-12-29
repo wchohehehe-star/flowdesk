@@ -17,7 +17,8 @@ from tw_data import (
     load_companies,
     load_inst_streaks,
     load_institutions,
-    institution_status,
+    institution_snapshot,
+    institution_notes,
     kept_institutions,
     retry_missing_institutions,
     set_institution_hook,
@@ -779,6 +780,7 @@ def build_tw_sectors() -> dict:
     progress, live = session_state(quote_date, quote_time)
 
     institutions: dict[str, dict] = {}
+    inst_snapshot = {"flows": {}, "listed_ok": False, "otc_ok": False, "complete": False, "listed_date": "", "otc_date": "", "listed_count": 0, "otc_count": 0, "version": 0, "listed": {}, "otc": {}}
     streak_ref = base_date or quote_date
     with ThreadPoolExecutor(max_workers=3) as pool:
         inst_f = None if live else pool.submit(lambda: load_institutions(quote_date))
@@ -787,8 +789,7 @@ def build_tw_sectors() -> dict:
         theme_f = pool.submit(lambda: CACHE.get("tw:themes", 6 * 3600, load_themes))
         if inst_f:
             try:
-                institutions, inst_notes = inst_f.result()
-                notes += inst_notes
+                inst_f.result()
             except NETWORK_ERRORS as exc:
                 notes.append(f"法人資料暫時讀不到（{exc}）")
         try:
@@ -805,22 +806,22 @@ def build_tw_sectors() -> dict:
         except NETWORK_ERRORS as exc:
             theme_book = {}
             notes.append(f"主題分類暫時讀不到，先看官方產業（{exc}）")
-    inst_status = institution_status(quote_date) if not live else {"listed_ok": False, "otc_ok": False, "complete": False, "listed_date": "", "otc_date": ""}
-    if not live and not inst_status.get("complete"):
-        retry_missing_institutions(quote_date)
-        missing = []
-        if not inst_status.get("listed_ok"):
-            missing.append("上市")
-        if not inst_status.get("otc_ok"):
-            missing.append("上櫃")
-        if missing:
-            notes.append("法人資料不完整，缺" + "、".join(missing) + "。缺的市場不當成零，族群法人合計先不顯示。")
+    if not live:
+        inst_snapshot = institution_snapshot(quote_date)
+        institutions = dict(inst_snapshot.get("flows") or {})
+        inst_status = inst_snapshot
+        if not inst_status.get("complete"):
+            retry_missing_institutions(quote_date)
+        notes += institution_notes(inst_snapshot)
+    else:
+        inst_status = {"listed_ok": False, "otc_ok": False, "complete": False, "listed_date": "", "otc_date": "", "listed_count": 0, "otc_count": 0, "version": 0}
     if institutions:
         streak_ref = quote_date
 
     stocks_by_code, groups = _stocks_from_quotes(
         quotes, companies, baseline, institutions, streaks, inst_status, progress, live
     )
+    matched_listed, matched_otc = _institution_match_counts(stocks_by_code, companies, inst_snapshot if not live else {})
 
     total_value = sum(stock["value"] for stock in stocks_by_code.values())
     comparable_today = sum(s["value"] for s in stocks_by_code.values() if s["prev_value"])
@@ -894,6 +895,11 @@ def build_tw_sectors() -> dict:
         "institutions_otc": bool(inst_status.get("otc_ok")),
         "institutions_listed_date": inst_status.get("listed_date") or None,
         "institutions_otc_date": inst_status.get("otc_date") or None,
+        "institution_version": inst_status.get("version") or 0,
+        "institutions_listed_count": inst_status.get("listed_count") or 0,
+        "institutions_otc_count": inst_status.get("otc_count") or 0,
+        "institution_matched_listed": matched_listed,
+        "institution_matched_otc": matched_otc,
         "rankings_valid": rankings_valid,
         "rankings_provisional": rankings_provisional,
         "coverage": coverage,
@@ -985,6 +991,11 @@ def build_tw_sectors() -> dict:
         "institutions_otc": bool(inst_status.get("otc_ok")),
         "institutions_listed_date": inst_status.get("listed_date") or None,
         "institutions_otc_date": inst_status.get("otc_date") or None,
+        "institution_version": inst_status.get("version") or 0,
+        "institutions_listed_count": inst_status.get("listed_count") or 0,
+        "institutions_otc_count": inst_status.get("otc_count") or 0,
+        "institution_matched_listed": matched_listed,
+        "institution_matched_otc": matched_otc,
         "total_value": total_value,
         "up": up_count,
         "down": down_count,
@@ -1047,6 +1058,49 @@ def _theme_groups(theme_book: dict, stocks_by_code: dict[str, dict]) -> tuple[di
     return theme_groups, theme_as_of
 
 
+def _institution_match_counts(stocks_by_code: dict[str, dict], companies: dict[str, dict], snapshot: dict) -> tuple[int, int]:
+    listed_flows = snapshot.get("listed") or {}
+    otc_flows = snapshot.get("otc") or {}
+    matched_listed = 0
+    matched_otc = 0
+    for code in stocks_by_code:
+        exchange = (companies.get(code) or {}).get("ex")
+        if exchange == "tse" and code in listed_flows:
+            matched_listed += 1
+        elif exchange == "otc" and code in otc_flows:
+            matched_otc += 1
+    return matched_listed, matched_otc
+
+
+def _snapshot_recorded(payload: dict, snapshot: dict) -> bool:
+    return (
+        int(payload.get("institution_version") or 0) == int(snapshot.get("version") or 0)
+        and int(payload.get("institutions_listed_count") or 0) == int(snapshot.get("listed_count") or 0)
+        and int(payload.get("institutions_otc_count") or 0) == int(snapshot.get("otc_count") or 0)
+        and bool(payload.get("has_institutions")) == bool(snapshot.get("complete"))
+        and bool(payload.get("institutions_listed")) == bool(snapshot.get("listed_ok"))
+        and bool(payload.get("institutions_otc")) == bool(snapshot.get("otc_ok"))
+    )
+
+
+def _institution_invariant_ok(payload: dict, snapshot: dict) -> bool:
+    if not payload or payload.get("live"):
+        return True
+    if payload.get("institutions_listed") and snapshot.get("listed_ok"):
+        if int(payload.get("institution_matched_listed") or 0) <= 0:
+            return False
+    if payload.get("institutions_otc") and snapshot.get("otc_ok"):
+        if int(payload.get("institution_matched_otc") or 0) <= 0:
+            return False
+    if payload.get("institutions_listed") and not snapshot.get("listed_ok"):
+        return False
+    if payload.get("institutions_otc") and not snapshot.get("otc_ok"):
+        return False
+    if payload.get("has_institutions") and not snapshot.get("complete"):
+        return False
+    return True
+
+
 def apply_same_day_institutions(payload: dict | None) -> dict | None:
     """Rebuild institution fields from the full same-day stock set."""
     if not payload or payload.get("live") or not payload.get("quote_date") or not payload.get("sectors"):
@@ -1054,13 +1108,8 @@ def apply_same_day_institutions(payload: dict | None) -> dict | None:
     day = payload.get("quote_date") or ""
     if _LAST_BUILD.get("quote_date") != day:
         return payload
-    status = institution_status(day)
-    same_state = (
-        bool(payload.get("has_institutions")) == bool(status.get("complete"))
-        and bool(payload.get("institutions_listed")) == bool(status.get("listed_ok"))
-        and bool(payload.get("institutions_otc")) == bool(status.get("otc_ok"))
-    )
-    if same_state:
+    status = institution_snapshot(day)
+    if _snapshot_recorded(payload, status) and _institution_invariant_ok(payload, status):
         return payload
     quotes = kept_close_quotes(day) or dict(_LAST_BUILD.get("quotes") or {})
     if len(_LAST_BUILD.get("quotes") or {}) > len(quotes):
@@ -1072,10 +1121,11 @@ def apply_same_day_institutions(payload: dict | None) -> dict | None:
     theme_book = _LAST_BUILD.get("theme_book") or {}
     progress = float(_LAST_BUILD.get("progress") or 1.0)
     live = bool(_LAST_BUILD.get("live"))
-    institutions = kept_institutions(day)
+    institutions = dict(status.get("flows") or {})
     stocks_by_code, groups = _stocks_from_quotes(
         quotes, companies, baseline, institutions, streaks, status, progress, live
     )
+    matched_listed, matched_otc = _institution_match_counts(stocks_by_code, companies, status)
     if not stocks_by_code:
         return payload
     total_value = sum(stock["value"] for stock in stocks_by_code.values())
@@ -1097,14 +1147,8 @@ def apply_same_day_institutions(payload: dict | None) -> dict | None:
         for note in (payload.get("notes") or [])
         if not _institution_note(note) and not str(note).startswith(KEPT_BOARD_NOTE_PREFIX)
     ]
-    if not live and not status.get("complete"):
-        missing = []
-        if not status.get("listed_ok"):
-            missing.append("上市")
-        if not status.get("otc_ok"):
-            missing.append("上櫃")
-        if missing:
-            notes.append("法人資料不完整，缺" + "、".join(missing) + "。缺的市場不當成零，族群法人合計先不顯示。")
+    if not live:
+        notes.extend(institution_notes(status))
     rebuilt = dict(payload)
     rebuilt.update({
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
@@ -1113,6 +1157,11 @@ def apply_same_day_institutions(payload: dict | None) -> dict | None:
         "institutions_otc": bool(status.get("otc_ok")),
         "institutions_listed_date": status.get("listed_date") or None,
         "institutions_otc_date": status.get("otc_date") or None,
+        "institution_version": status.get("version") or 0,
+        "institutions_listed_count": status.get("listed_count") or 0,
+        "institutions_otc_count": status.get("otc_count") or 0,
+        "institution_matched_listed": matched_listed,
+        "institution_matched_otc": matched_otc,
         "has_baseline": has_baseline,
         "total_value": total_value,
         "up": up_count,
@@ -1160,7 +1209,49 @@ def _keep_same_day_sections(current: dict | None, chosen: dict | None) -> dict |
     return kept
 
 
+def _hide_institution_sums(payload: dict, snapshot: dict) -> dict:
+    hidden = dict(payload)
+    if not snapshot.get("listed_ok"):
+        hidden["institutions_listed"] = False
+    if not snapshot.get("otc_ok"):
+        hidden["institutions_otc"] = False
+    if not hidden.get("institutions_listed") or int(hidden.get("institution_matched_listed") or 0) <= 0:
+        hidden["institutions_listed"] = False
+    if not hidden.get("institutions_otc") or int(hidden.get("institution_matched_otc") or 0) <= 0:
+        hidden["institutions_otc"] = False
+    hidden["has_institutions"] = bool(hidden.get("institutions_listed") and hidden.get("institutions_otc"))
+    if not hidden["has_institutions"]:
+        for group in (hidden.get("sectors") or []) + (hidden.get("themes") or []):
+            group["inst_value"] = None
+        notes = [note for note in (hidden.get("notes") or []) if not _institution_note(note)]
+        notes.extend(institution_notes({
+            "complete": False,
+            "listed_ok": bool(hidden.get("institutions_listed")),
+            "otc_ok": bool(hidden.get("institutions_otc")),
+        }))
+        hidden["notes"] = unique_notes(notes)
+    return hidden
+
+
+def finalize_institutions(payload: dict | None) -> dict | None:
+    if not payload or payload.get("live") or not payload.get("quote_date") or not payload.get("sectors"):
+        return payload
+    snapshot = institution_snapshot(payload.get("quote_date") or "")
+    if _snapshot_recorded(payload, snapshot) and _institution_invariant_ok(payload, snapshot):
+        if snapshot.get("complete"):
+            cleaned = dict(payload)
+            cleaned["notes"] = unique_notes([note for note in (payload.get("notes") or []) if not _institution_note(note)])
+            return cleaned
+        return payload
+    rebuilt = apply_same_day_institutions(payload) or payload
+    snapshot = institution_snapshot(payload.get("quote_date") or "")
+    if _snapshot_recorded(rebuilt, snapshot) and _institution_invariant_ok(rebuilt, snapshot):
+        return rebuilt
+    return _hide_institution_sums(rebuilt, snapshot)
+
+
 def _publish_board(payload: dict) -> dict:
+    payload = finalize_institutions(payload) or payload
     chosen = complete_board(payload)
     CACHE._items["tw:sectors"] = (__import__("time").time(), chosen)
     _write_sector_snapshot(chosen)
