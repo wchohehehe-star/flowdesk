@@ -956,11 +956,13 @@ def load_official_close(day: date, companies: dict[str, dict], on_listed=None, o
             notes.append("上櫃先用 MIS 最後行情。這不是櫃買官方收盤統計。官方檔到了會再換上，且不會用比較少的檔數蓋掉這份。")
             if on_otc:
                 on_otc(dict(quotes), otc_date, list(notes))
-    if listed_date and not otc_date:
+    if listed_date and otc_source == "mis_fallback":
+        notes.append(f"目前顯示 {listed_date} 上市官方收盤，上櫃是 MIS 最後行情，不是櫃買官方收盤。")
+    elif listed_date and not otc_date:
         notes.append(f"目前顯示上市官方收盤 {listed_date}。上櫃官方收盤還沒對上同一天。")
     elif otc_date and not listed_date:
         notes.append(f"目前顯示上櫃官方收盤 {otc_date}。上市官方收盤還沒對上同一天。")
-    elif listed_date and otc_date:
+    elif listed_date and otc_date and otc_source == "official_close":
         notes.append(f"目前顯示 {listed_date} 上市與上櫃官方收盤。")
     if not quotes:
         raise RuntimeError("今日官方收盤尚未公布")

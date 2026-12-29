@@ -161,6 +161,36 @@ class BoardColdStartTests(unittest.TestCase):
             time.sleep(0.5)
         self.assertEqual(calls["n"], 1)
 
+    def test_enriched_payload_replaces_preliminary_at_equal_coverage(self):
+        preliminary = self._board("2026-12-29", 1988, 901)
+        preliminary["status"] = "preliminary"
+        preliminary["up"] = 900
+        preliminary["down"] = 800
+        preliminary["temperature"] = {"label": "偏熱", "score": 70}
+        enriched = dict(preliminary)
+        enriched["status"] = "ready"
+        enriched["futures"] = {"ok": True}
+        enriched["generated_at"] = "2026-12-29 16:31:00"
+        chosen = tw_sectors.choose_snapshot(preliminary, enriched)
+        self.assertEqual(chosen["status"], "ready")
+        self.assertEqual(chosen["generated_at"], "2026-12-29 16:31:00")
+
+    def test_official_otc_does_not_replace_fuller_fallback(self):
+        fallback = self._board("2026-12-29", 1988, 901)
+        fallback["coverage"]["otc_source"] = "mis_fallback"
+        fallback["rankings_valid"] = True
+        official = self._board("2026-12-29", 1964, 874, generated="2026-12-29 16:32:00")
+        official["coverage"]["otc_source"] = "official_close"
+        official["rankings_valid"] = True
+        chosen = tw_sectors.choose_snapshot(fallback, official)
+        self.assertEqual(chosen["coverage"]["received"], 1988)
+
+    def test_complete_board_fills_missing_keys_with_null(self):
+        filled = tw_sectors.complete_board({"quote_date": "2026-12-29", "status": "preliminary"})
+        for key in ("up", "down", "temperature", "has_baseline", "has_institutions"):
+            self.assertIn(key, filled)
+            self.assertIsNone(filled[key])
+
     def test_date_mismatch_is_not_trustworthy(self):
         coverage = {
             "listed_date": "2026-12-29",
