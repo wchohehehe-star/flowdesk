@@ -241,20 +241,84 @@ def load_otc_institutions(day: date) -> tuple[str, dict[str, dict]]:
     return inst_date, found
 
 
-def load_institutions(day_iso: str) -> tuple[dict[str, dict], list[str]]:
-    """Listed and OTC institutional flows for one day; whatever is published so far."""
+_INST_LOCK = threading.Lock()
+_INST_KEEP: dict[str, dict] = {}
+_INST_RETRYING: set[str] = set()
+
+
+def institution_status(day_iso: str) -> dict:
+    with _INST_LOCK:
+        kept = _INST_KEEP.get(day_iso) or {}
+        return {
+            "listed_ok": bool(kept.get("listed")),
+            "otc_ok": bool(kept.get("otc")),
+            "listed_date": kept.get("listed_date") or "",
+            "otc_date": kept.get("otc_date") or "",
+            "complete": bool(kept.get("listed") and kept.get("otc")),
+        }
+
+
+def _remember_institutions(day_iso: str, market: str, inst_date: str, flows: dict) -> None:
+    if inst_date != day_iso or not flows:
+        return
+    with _INST_LOCK:
+        slot = _INST_KEEP.setdefault(day_iso, {})
+        slot[market] = dict(flows)
+        slot[f"{market}_date"] = inst_date
+
+
+def _fetch_institution_market(day_iso: str, market: str) -> tuple[dict, str]:
     day = date.fromisoformat(day_iso)
+    label = "上市" if market == "listed" else "上櫃"
+    loader = load_listed_institutions if market == "listed" else load_otc_institutions
+    try:
+        inst_date, flows = loader(day)
+    except NETWORK_ERRORS as exc:
+        return {}, f"{label}法人資料暫時讀不到（{exc}）"
+    if inst_date != day_iso or not flows:
+        return {}, f"{label}法人資料尚未公布"
+    _remember_institutions(day_iso, market, inst_date, flows)
+    return flows, ""
+
+
+def retry_missing_institutions(day_iso: str) -> None:
+    status = institution_status(day_iso)
+    missing = [market for market, ok in (("listed", status["listed_ok"]), ("otc", status["otc_ok"])) if not ok]
+    if not missing:
+        return
+    with _INST_LOCK:
+        if day_iso in _INST_RETRYING:
+            return
+        _INST_RETRYING.add(day_iso)
+
+    def _run():
+        try:
+            for market in missing:
+                _fetch_institution_market(day_iso, market)
+        finally:
+            with _INST_LOCK:
+                _INST_RETRYING.discard(day_iso)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def load_institutions(day_iso: str) -> tuple[dict[str, dict], list[str]]:
+    """Listed and OTC institutional flows for one day. Validated markets are kept."""
     found: dict[str, dict] = {}
     notes = []
-    for label, loader in (("上市", load_listed_institutions), ("上櫃", load_otc_institutions)):
-        try:
-            inst_date, flows = loader(day)
-            if inst_date == day_iso:
-                found.update(flows)
-            else:
-                notes.append(f"{label}法人資料尚未公布")
-        except NETWORK_ERRORS as exc:
-            notes.append(f"{label}法人資料暫時讀不到（{exc}）")
+    status = institution_status(day_iso)
+    for market, ok in (("listed", status["listed_ok"]), ("otc", status["otc_ok"])):
+        if ok:
+            with _INST_LOCK:
+                found.update((_INST_KEEP.get(day_iso) or {}).get(market) or {})
+            continue
+        flows, note = _fetch_institution_market(day_iso, market)
+        if flows:
+            found.update(flows)
+        elif note:
+            notes.append(note)
+    if not institution_status(day_iso)["complete"]:
+        retry_missing_institutions(day_iso)
     return found, notes
 
 

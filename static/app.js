@@ -721,6 +721,14 @@ function renderSpark(path, todayShare, quoteDate) {
   return svg;
 }
 
+function institutionLabel(data) {
+  const missing = [];
+  if (data.institutions_listed === false) missing.push("上市");
+  if (data.institutions_otc === false) missing.push("上櫃");
+  if (missing.length) return `缺${missing.join("、")}`;
+  return "尚未公布";
+}
+
 function renderTw() {
   const data = state.data.tw;
   if (!data) return;
@@ -752,11 +760,15 @@ function renderTw() {
     ? `${session}。行情已到，族群排名還在計算。`
     : data.rankings_valid === false
     ? `${session}。行情覆蓋不足，族群排名先不顯示。`
+    : data.has_baseline == null
+    ? `${session}。行情已到，族群排名還在計算。`
     : data.has_baseline || days > 1
     ? `${session}，與 ${baseDate || "較早交易日"} 比較各${useThemes ? "主題" : "族群"}分到的成交金額比重。`
     : `${session}。前一交易日資料暫缺，先用加權漲跌排序。`;
   const span = days === 1 ? "上一交易日" : `${days} 個交易日前`;
-  if (!data.has_baseline && days === 1) {
+  if (data.has_baseline == null && days === 1) {
+    $("#tw-explain").textContent = "行情已到，族群排名還在計算。";
+  } else if (!data.has_baseline && days === 1) {
     $("#tw-explain").textContent = "前一交易日資料暫缺，長條先看加權漲跌。往右是上漲，往左是下跌。點一列看股票。";
   } else if (useThemes) {
     $("#tw-explain").textContent = `長條是這個主題的成交金額比重，比${span}多了或少了幾個百分點。這是成交比重變化，不是實際資金流入流出，也不是買賣訊號。主題可以重疊，所以比重加總會超過 100%。${datedLabel(data.theme_as_of, "主題成員資料日")}。點一列看股票。`;
@@ -776,7 +788,8 @@ function renderTw() {
   renderPosition($("#tw-position"), data.position);
   renderSession($("#tw-session"), data.session_view);
   const coverage = data.coverage || {};
-  const rankingsValid = data.rankings_valid !== false;
+  const computing = data.status === "preliminary" || data.status === "loading" || data.up == null;
+  const rankingsValid = data.rankings_valid !== false && !computing;
   const coverageBox = $("#tw-coverage");
   if (data.status === "loading" && !data.quote_date) {
     coverageBox.hidden = false;
@@ -819,10 +832,10 @@ function renderTw() {
   }
   $("#tw-stats").replaceChildren(
     stat("行情", session),
-    stat("全市場成交（估）", rankingsValid ? money(data.total_value) : "覆蓋不足"),
+    stat("全市場成交（估）", computing ? "計算中" : rankingsValid ? money(data.total_value) : "覆蓋不足"),
     stat("上漲 / 下跌家數", data.up == null || data.down == null ? "計算中" : `${data.up} / ${data.down}`),
     stat("行情覆蓋", coverage.requested ? `${coverage.received} / ${coverage.requested} 檔（${((coverage.ratio || 0) * 100).toFixed(1)}%）` : "讀取中"),
-    stat("法人資料", data.has_institutions ? "已併入" : data.has_institutions == null ? "計算中" : data.live ? "收盤後公布" : "尚未公布")
+    stat("法人資料", data.has_institutions ? "已併入" : data.live ? "收盤後公布" : institutionLabel(data))
   );
 
   const sectors = rankingsValid ? (useThemes ? themes : data.sectors) : [];
@@ -878,7 +891,9 @@ function renderTwDetail(sector, data) {
   box.replaceChildren();
   if (!sector) {
     box.append(el("p", "muted", data && data.rankings_valid === false
-      ? "即時行情覆蓋不足，所以這裡先不顯示族群明細。"
+      ? (data.status === "preliminary" || data.status === "loading" || data.up == null
+        ? "族群排名還在計算。"
+        : "行情覆蓋不足，所以這裡先不顯示族群明細。")
       : "目前沒有可顯示的族群明細。"));
     return;
   }
@@ -900,7 +915,7 @@ function renderTwDetail(sector, data) {
     stat("買盤位置", signed(sector.pressure, 0), tone(sector.pressure)),
     stat("量能（對昨日同時段）", sector.rvol == null ? "—" : `${sector.rvol.toFixed(2)} 倍`),
     stat("漲 / 跌家數", `${sector.up} / ${sector.down}`),
-    stat("三大法人", sector.inst_value == null ? "收盤後" : money(sector.inst_value), tone(sector.inst_value))
+    stat("三大法人", sector.inst_value == null ? (data.live ? "收盤後" : "資料不完整") : money(sector.inst_value), tone(sector.inst_value))
   );
   box.append(metrics);
   box.append(el("p", "explain", "比重變化的單位是百分點，畫面上寫成「點」。資金移入要同時符合比重增加、而且加權價格上漲；資金移出要同時符合比重減少、而且加權價格下跌。只看到比重往一邊走、價格沒有同向時，標籤會改寫成比重增加或比重減少，不再寫持平。買盤位置：價格落在今天最高與最低之間的哪裡，+100 是收在最高、-100 是收在最低，用成交金額加權。這不是收盤價預估，也不是買賣訊號。"));

@@ -17,6 +17,8 @@ from tw_data import (
     load_companies,
     load_inst_streaks,
     load_institutions,
+    institution_status,
+    retry_missing_institutions,
     latest_night_tx,
     load_futures,
     load_history,
@@ -231,6 +233,7 @@ def is_pick(stock: dict) -> bool:
         and stock["value"] >= PICK_MIN_VALUE
         and stock["pressure"] >= PICK_MIN_PRESSURE * 100
         and (stock["rvol"] is None or stock["rvol"] >= 1.0)
+        and stock.get("inst_missing") is not True
         and (stock["inst_value"] is None or stock["inst_value"] >= 0)
     )
 
@@ -295,6 +298,7 @@ def summarize_group(
     prev_cmp = sum(s["prev_value"] for s in stocks if s["prev_value"])
     share_now = today_cmp / comparable_today * 100 if has_baseline else None
     share_prev = prev_cmp / comparable_prev * 100 if has_baseline else None
+    inst_missing = any(s.get("inst_missing") for s in stocks)
     inst_values = [s["inst_value"] for s in stocks if s["inst_value"] is not None]
     stocks = sorted(stocks, key=lambda s: s["value"], reverse=True)
     top = stocks[0]
@@ -310,7 +314,9 @@ def summarize_group(
         risks = []
         if stock["change_pct"] >= 7:
             risks.append("漲幅已高，接近候選上限 8.5%")
-        if stock.get("inst_value") is None:
+        if stock.get("inst_missing"):
+            risks.append("這個市場的法人資料還沒到，不能當成零或賣超")
+        elif stock.get("inst_value") is None:
             risks.append("法人資料收盤後才公布，隔日開盤可能已經變動")
         elif stock["inst_value"] < 0:
             risks.append("三大法人目前是賣超")
@@ -332,7 +338,7 @@ def summarize_group(
         "rvol": round(today_cmp / (prev_cmp * progress), 2) if prev_cmp else None,
         "up": sum(1 for s in stocks if s["change_pct"] > 0),
         "down": sum(1 for s in stocks if s["change_pct"] < 0),
-        "inst_value": sum(inst_values) if inst_values else None,
+        "inst_value": None if inst_missing or not inst_values else sum(inst_values),
         "leader": leader,
         "picks": [dict(s, reasons=pick_reasons(s)) for s in picks[:6]],
         "stocks": stocks[:STOCKS_PER_SECTOR],
@@ -592,7 +598,7 @@ def build_tw_sectors() -> dict:
     institutions: dict[str, dict] = {}
     streak_ref = base_date or quote_date
     with ThreadPoolExecutor(max_workers=3) as pool:
-        inst_f = None if live else pool.submit(lambda: CACHE.get(f"tw:inst:{quote_date}", 600, lambda: load_institutions(quote_date)))
+        inst_f = None if live else pool.submit(lambda: load_institutions(quote_date))
         streak_f = pool.submit(lambda: CACHE.get(f"tw:streaks:{streak_ref}", 6 * 3600, lambda: load_inst_streaks(streak_ref)))
         hist_f = pool.submit(lambda: CACHE.get(f"tw:history:{quote_date}", 6 * 3600, lambda: load_history(quote_date, 10)))
         theme_f = pool.submit(lambda: CACHE.get("tw:themes", 6 * 3600, load_themes))
@@ -616,6 +622,16 @@ def build_tw_sectors() -> dict:
         except NETWORK_ERRORS as exc:
             theme_book = {}
             notes.append(f"主題分類暫時讀不到，先看官方產業（{exc}）")
+    inst_status = institution_status(quote_date) if not live else {"listed_ok": False, "otc_ok": False, "complete": False, "listed_date": "", "otc_date": ""}
+    if not live and not inst_status.get("complete"):
+        retry_missing_institutions(quote_date)
+        missing = []
+        if not inst_status.get("listed_ok"):
+            missing.append("上市")
+        if not inst_status.get("otc_ok"):
+            missing.append("上櫃")
+        if missing:
+            notes.append("法人資料不完整，缺" + "、".join(missing) + "。缺的市場不當成零，族群法人合計先不顯示。")
     if institutions:
         streak_ref = quote_date
 
@@ -639,6 +655,10 @@ def build_tw_sectors() -> dict:
             "pressure": round(close_location(quote["high"], quote["low"], quote["price"]) * 100),
             "rvol": round(quote["value"] / (prev_value * progress), 2) if prev_value else None,
             "inst_value": round(flow["inst_shares"] * quote["price"]) if flow else None,
+            "inst_missing": (not live) and (
+                (info.get("ex") == "tse" and not inst_status.get("listed_ok"))
+                or (info.get("ex") == "otc" and not inst_status.get("otc_ok"))
+            ),
             "inst_streak": st.get("inst_streak", 0),
         }
         stocks_by_code[code] = stock
@@ -668,8 +688,10 @@ def build_tw_sectors() -> dict:
         notes.append("近況歷史含倉庫內已保存的公開收盤資料，種子最新日期 2026-12-28。")
     if len(windows) < 10:
         notes.append(f"近況只取得 {len(windows)} 個交易日，拉桿最長看到第 {len(windows) or 1} 日。")
-    else:
+    elif live:
         notes.append("拉桿 1 到 10 日：今天的成交比重，減去那麼多個交易日前那一天的比重。盤中的今天還沒收完，天數愈短愈容易晃。")
+    else:
+        notes.append("拉桿 1 到 10 日：今天的成交比重，減去那麼多個交易日前那一天的比重。")
 
     theme_groups: dict[str, list[dict]] = {}
     theme_as_of = ""
@@ -709,7 +731,11 @@ def build_tw_sectors() -> dict:
         "live": live,
         "base_date": base_date,
         "has_baseline": has_baseline,
-        "has_institutions": bool(institutions),
+        "has_institutions": bool(inst_status.get("complete")) if not live else False,
+        "institutions_listed": bool(inst_status.get("listed_ok")),
+        "institutions_otc": bool(inst_status.get("otc_ok")),
+        "institutions_listed_date": inst_status.get("listed_date") or None,
+        "institutions_otc_date": inst_status.get("otc_date") or None,
         "rankings_valid": rankings_valid,
         "rankings_provisional": rankings_provisional,
         "coverage": coverage,
@@ -729,7 +755,9 @@ def build_tw_sectors() -> dict:
     })
     with _BOARD_LOCK:
         current = _BOARD.get("payload")
-        if not (current and current.get("sectors") and _coverage_received(current) > (coverage.get("received") or 0)):
+        if current and current.get("status") == "ready" and current.get("sectors"):
+            pass
+        elif not (current and current.get("sectors") and _coverage_received(current) > (coverage.get("received") or 0)):
             _BOARD["payload"] = preliminary
             _BOARD["status"] = "preliminary"
     return complete_board({
@@ -741,7 +769,11 @@ def build_tw_sectors() -> dict:
         "progress": round(progress, 3),
         "base_date": base_date,
         "has_baseline": has_baseline,
-        "has_institutions": bool(institutions),
+        "has_institutions": bool(inst_status.get("complete")) if not live else False,
+        "institutions_listed": bool(inst_status.get("listed_ok")),
+        "institutions_otc": bool(inst_status.get("otc_ok")),
+        "institutions_listed_date": inst_status.get("listed_date") or None,
+        "institutions_otc_date": inst_status.get("otc_date") or None,
         "total_value": total_value,
         "up": up_count,
         "down": down_count,
@@ -852,6 +884,8 @@ def choose_snapshot(current: dict | None, incoming: dict | None) -> dict | None:
         and _coverage_received(incoming) >= _coverage_received(current)
     ):
         return incoming
+    if current.get("status") == "ready" and incoming.get("status") != "ready":
+        return current
     if _coverage_received(incoming) == _coverage_received(current) and _board_richness(incoming) > _board_richness(current):
         return incoming
     if _coverage_received(incoming) < _coverage_received(current):
@@ -1015,8 +1049,22 @@ def _start_refresh() -> bool:
     return True
 
 
+def _after_close_complete(payload: dict | None) -> bool:
+    if not payload or payload.get("status") != "ready" or payload.get("live"):
+        return False
+    if not _after_close_now():
+        return False
+    if payload.get("quote_date") != datetime.now(TW_TZ).date().isoformat():
+        return False
+    coverage = payload.get("coverage") or {}
+    quotes_ok = bool(coverage.get("trustworthy")) and (coverage.get("otc_source") in {"official_close", "mis_fallback", None} or coverage.get("received"))
+    return bool(payload.get("has_institutions") and quotes_ok and payload.get("quote_time") == "收盤")
+
+
 def get_tw_sectors() -> dict:
     fresh = CACHE._fresh("tw:sectors", LIVE_TTL)
+    if fresh and _after_close_complete(fresh[1]):
+        return fresh[1]
     if fresh:
         return fresh[1]
     with _BOARD_LOCK:
@@ -1025,7 +1073,9 @@ def get_tw_sectors() -> dict:
         error = _BOARD.get("error") or ""
     if current and current.get("quote_date") and current.get("sectors"):
         age_ok = CACHE._fresh("tw:sectors", LIVE_TTL)
-        if age_ok and status == "ready" and current.get("status") == "ready":
+        if (age_ok or _after_close_complete(current)) and status == "ready" and current.get("status") == "ready":
+            if not current.get("has_institutions") and not current.get("live"):
+                retry_missing_institutions(current.get("quote_date") or "")
             return complete_board(current)
         if current.get("status") != "ready":
             return complete_board(current)

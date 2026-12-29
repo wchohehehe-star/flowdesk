@@ -177,7 +177,7 @@ def build_report() -> dict:
 
     if aligned:
         suitable = [public_row(row, True, streaks.get(row["code"])) for row in rows if is_suitable(row)]
-        suitable.sort(key=lambda row: row["inst_value"] or 0, reverse=True)
+        suitable.sort(key=lambda row: row["inst_value"] if row["inst_value"] is not None else float("-inf"), reverse=True)
         mode = "aligned"
         headline = "收盤後候選名單：法人買超，而且股價還在漲、成交金額夠大。排序依法人買超金額估計，不是預期報酬。"
     else:
@@ -196,13 +196,13 @@ def build_report() -> dict:
 
     hot = [public_row(row, aligned, streaks.get(row["code"])) for row in sorted(rows, key=lambda item: item["trade_value"], reverse=True)[:20]]
     caution = [public_row(row, True, streaks.get(row["code"])) for row in rows if is_caution(row)]
-    caution.sort(key=lambda row: row["inst_value"] or 0, reverse=True)
+    caution.sort(key=lambda row: row["inst_value"] if row["inst_value"] is not None else float("-inf"), reverse=True)
     streak_rows = [
         public_row(row, aligned, streaks.get(row["code"]))
         for row in rows
         if (streaks.get(row["code"]) or {}).get("inst_streak", 0) >= 3 and row["trade_value"] >= MIN_TRADE_VALUE
     ]
-    streak_rows.sort(key=lambda r: (r["inst_streak"], r["inst_value"] or 0, r["trade_value"]), reverse=True)
+    streak_rows.sort(key=lambda r: (r["inst_streak"], r["inst_value"] if r["inst_value"] is not None else float("-inf"), r["trade_value"]), reverse=True)
     return {
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M"),
         "quote_date": listed_date,
