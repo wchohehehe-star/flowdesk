@@ -12,3 +12,5 @@ services:
         value: 0.0.0.0
       - key: FLOWDESK_PASSWORD
         sync: false
+      - key: FLOWDESK_API_TOKEN
+        sync: false

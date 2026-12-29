@@ -58,7 +58,7 @@
 
 1. 把這個專案推到你自己的 GitHub 儲存庫（含 `render.yaml`）。
 2. 到 [Render](https://render.com) 註冊免費帳號，按「New → Blueprint」，選這個儲存庫。它會建立一個免費的 Web Service。
-3. 在 Render 的環境變數裡設定 `FLOWDESK_PASSWORD`（一組夠長的密碼，自己保管，不要寫進程式或提交上去）。`FLOWDESK_HOST` 已由 `render.yaml` 設為 `0.0.0.0`。
+3. 在 Render 的環境變數裡設定 `FLOWDESK_PASSWORD`（一組夠長的密碼，自己保管，不要寫進程式或提交上去）。`FLOWDESK_HOST` 已由 `render.yaml` 設為 `0.0.0.0`。若要給自動讀取程式用，再另設 `FLOWDESK_API_TOKEN`；沒設這個變數時，`/api/data` 會關閉，不會變成公開資料。
 4. 等部署完成，Render 會給一個 `https://flowdesk-xxxx.onrender.com` 網址。免費服務閒置 15 分鐘會休眠，下次打開約等 1 分鐘喚醒。
 5. iPhone 用 Safari 開那個網址、輸入密碼登入，再按「分享 → 加入主畫面」，桌面就會有一個像 App 的圖示。本機電腦關機也不影響雲端版。
 
@@ -76,6 +76,8 @@ $env:FLOWDESK_PASSWORD = "換成你的密碼"
 - 在這個工具裡存證券帳號、密碼或下單權限。它不需要。
 
 程式本身也有防護：只接受 `127.0.0.1`、`localhost`、`*.ts.net`、`*.onrender.com` 和 `FLOWDESK_ALLOWED_HOSTS` 指定的主機名稱（擋 DNS rebinding），並加上禁止被嵌入網頁、禁止外部腳本的安全標頭。`/healthz` 供雲端健康檢查使用，不回傳任何資料。
+
+自動讀取用 `GET /api/data`，Header 帶 `Authorization: Bearer <FLOWDESK_API_TOKEN>`。不要把 token 放在網址上。可用 `?symbols=2330,MU` 指定要查的代號；沒寫就查一組常用代號。回應含台股族群、美股族群、法人資料日期、單位，以及行情覆蓋是否足夠。這是唯讀 GET，不能改任何資料。密碼登入維持不變。
 
 ## 檔案
 

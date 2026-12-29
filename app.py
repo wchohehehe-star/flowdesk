@@ -13,6 +13,15 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from data_api import (
+    api_token,
+    bearer_from_header,
+    build_data_snapshot,
+    endpoint_enabled,
+    parse_symbols,
+    query_has_token,
+    token_matches,
+)
 from tw_brokers import get_broker_report, get_broker_scan, get_special_monitor, get_stock_chart
 from tw_screen import get_report
 from tw_sectors import get_tw_sectors
@@ -161,6 +170,9 @@ class Handler(BaseHTTPRequestHandler):
             expired = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
             self.send_redirect("/login" if PASSWORD else "/", {"Set-Cookie": expired})
             return
+        if path == "/api/data":
+            self.handle_data_api(parsed)
+            return
         if not self.check_auth(path):
             return
         if path == "/healthz":
@@ -230,11 +242,51 @@ class Handler(BaseHTTPRequestHandler):
 
     do_HEAD = do_GET
 
+    def handle_data_api(self, parsed):
+        query = urllib.parse.parse_qs(parsed.query)
+        if query_has_token(query):
+            self.send_json(400, {"error": "token must be sent in the Authorization header"})
+            return
+        if not endpoint_enabled():
+            self.send_json(503, {"error": "data endpoint disabled"})
+            return
+        provided = bearer_from_header(self.headers.get("Authorization"))
+        if not token_matches(provided, api_token()):
+            self.send_json(401, {"error": "unauthorized"})
+            return
+        try:
+            symbols = parse_symbols((query.get("symbols") or [""])[0])
+            self.send_json(200, build_data_snapshot(symbols))
+        except Exception as exc:
+            self.send_json(502, {"error": str(exc)})
+
+    def do_PUT(self):
+        self._reject_data_write()
+
+    def do_PATCH(self):
+        self._reject_data_write()
+
+    def do_DELETE(self):
+        self._reject_data_write()
+
+    def _reject_data_write(self):
+        if not host_allowed(self.headers.get("Host")):
+            self.send_body(403, "不允許的主機名稱".encode("utf-8"), "text/plain; charset=utf-8")
+            return
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/data":
+            self.send_json(405, {"error": "GET only"})
+            return
+        self.send_json(404, {"error": "not found"})
+
     def do_POST(self):
         if not host_allowed(self.headers.get("Host")):
             self.send_body(403, "不允許的主機名稱".encode("utf-8"), "text/plain; charset=utf-8")
             return
         path = urllib.parse.urlsplit(self.path).path
+        if path == "/api/data":
+            self.send_json(405, {"error": "GET only"})
+            return
         if path == "/logout":
             expired = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
             self.send_redirect("/login" if PASSWORD else "/", {"Set-Cookie": expired})
@@ -255,7 +307,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_redirect(f"/login?error=1&next={urllib.parse.quote(next_url, safe='')}")
 
     def log_message(self, fmt, *args):
-        print("[%s] %s" % (self.log_date_time_string(), fmt % args))
+        message = fmt % args
+        lowered = message.lower()
+        if "authorization" in lowered or "bearer " in lowered or "token=" in lowered:
+            message = "[redacted]"
+        print("[%s] %s" % (self.log_date_time_string(), message))
 
 
 class Server(ThreadingHTTPServer):
