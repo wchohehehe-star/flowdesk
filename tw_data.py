@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
 import threading
@@ -16,6 +18,12 @@ from statistics import pstdev
 from common import NETWORK_ERRORS, TW_TZ, USER_AGENT, fetch_json, parse_number
 
 SESSION_CACHE = Path(__file__).resolve().parent / ".cache" / "tw_sessions"
+COMPANY_CACHE = Path(__file__).resolve().parent / ".cache" / "tw_companies.json"
+LISTED_MIN_UNIVERSE = 800
+OTC_MIN_UNIVERSE = 400
+COMPANY_TTL = 6 * 3600
+_COMPANY_MEM: tuple[float, dict, list[str]] | None = None
+_COMPANY_LOCK = threading.Lock()
 
 COMMON_CODE = re.compile(r"^[1-9]\d{3}$")
 MIS_URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&delay=0&ex_ch="
@@ -297,37 +305,181 @@ def load_inst_streaks(end_iso: str, target_days: int = 5) -> dict[str, dict]:
     return streaks
 
 
+def fetch_text(url: str, timeout: float = 30) -> str:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read().decode("utf-8-sig", "replace")
+
+
+def _retry_call(fn, attempts: int = 3, delay: float = 1.2):
+    last = None
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except NETWORK_ERRORS as exc:
+            last = exc
+            print(f"[companies] attempt {attempt + 1}/{attempts} failed: {exc}")
+            if attempt + 1 < attempts:
+                time.sleep(delay * (attempt + 1))
+    raise last
+
+
+def universe_counts(companies: dict[str, dict]) -> tuple[int, int]:
+    listed = sum(1 for info in companies.values() if info.get("ex") == "tse")
+    otc = sum(1 for info in companies.values() if info.get("ex") == "otc")
+    return listed, otc
+
+
+def universe_complete(companies: dict[str, dict]) -> bool:
+    listed, otc = universe_counts(companies)
+    return listed >= LISTED_MIN_UNIVERSE and otc >= OTC_MIN_UNIVERSE
+
+
+def _parse_listed_companies(rows) -> dict[str, dict]:
+    found = {}
+    for item in rows or []:
+        code = str(item.get("公司代號", "")).strip()
+        if COMMON_CODE.match(code):
+            found[code] = {
+                "name": str(item.get("公司簡稱", "")).strip() or code,
+                "industry": industry_name(item.get("產業別")),
+                "ex": "tse",
+                "market": "上市",
+            }
+    return found
+
+
+def _parse_otc_companies(rows) -> tuple[dict[str, dict], str]:
+    found = {}
+    as_of = ""
+    for item in rows or []:
+        code = str(item.get("SecuritiesCompanyCode", "")).strip()
+        if COMMON_CODE.match(code):
+            found[code] = {
+                "name": str(item.get("CompanyAbbreviation", "")).strip() or code,
+                "industry": industry_name(item.get("SecuritiesIndustryCode")),
+                "ex": "otc",
+                "market": "上櫃",
+            }
+            stamp = str(item.get("Date") or "")
+            if stamp:
+                as_of = roc_to_iso(stamp) if stamp[:3].isdigit() and len(stamp) >= 7 else stamp
+    return found, as_of
+
+
+def _parse_otc_csv(text: str) -> tuple[dict[str, dict], str]:
+    found = {}
+    as_of = ""
+    for item in csv.DictReader(io.StringIO(text)):
+        code = str(item.get("公司代號", "")).strip()
+        if COMMON_CODE.match(code):
+            found[code] = {
+                "name": str(item.get("公司簡稱", "")).strip() or code,
+                "industry": industry_name(item.get("產業別")),
+                "ex": "otc",
+                "market": "上櫃",
+            }
+            stamp = str(item.get("出表日期") or "")
+            if stamp:
+                as_of = roc_to_iso(stamp)
+    return found, as_of
+
+
+def _read_company_disk() -> dict | None:
+    if not COMPANY_CACHE.exists():
+        return None
+    try:
+        payload = json.loads(COMPANY_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    companies = payload.get("companies") or {}
+    if universe_complete(companies):
+        return payload
+    return None
+
+
+def _write_company_disk(companies: dict[str, dict], listed_date: str, otc_date: str) -> None:
+    if not universe_complete(companies):
+        return
+    COMPANY_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "saved_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "listed_date": listed_date,
+        "otc_date": otc_date,
+        "companies": companies,
+    }
+    try:
+        COMPANY_CACHE.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def load_companies() -> tuple[dict[str, dict], list[str]]:
     """Common stock code -> name, industry and exchange channel."""
     found: dict[str, dict] = {}
     notes = []
+    listed_date = ""
+    otc_date = ""
     try:
-        for item in fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap03_L"):
-            code = str(item.get("公司代號", "")).strip()
-            if COMMON_CODE.match(code):
-                found[code] = {
-                    "name": str(item.get("公司簡稱", "")).strip() or code,
-                    "industry": industry_name(item.get("產業別")),
-                    "ex": "tse",
-                    "market": "上市",
-                }
+        rows = _retry_call(lambda: fetch_json("https://openapi.twse.com.tw/v1/opendata/t187ap03_L"))
+        found.update(_parse_listed_companies(rows))
+        listed_date = datetime.now(TW_TZ).date().isoformat()
     except NETWORK_ERRORS as exc:
         notes.append(f"上市公司產業別讀不到（{exc}）")
+    otc_found: dict[str, dict] = {}
     try:
-        for item in fetch_json("https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O", timeout=25):
-            code = str(item.get("SecuritiesCompanyCode", "")).strip()
-            if COMMON_CODE.match(code) and code not in found:
-                found[code] = {
-                    "name": str(item.get("CompanyAbbreviation", "")).strip() or code,
-                    "industry": industry_name(item.get("SecuritiesIndustryCode")),
-                    "ex": "otc",
-                    "market": "上櫃",
-                }
+        rows = _retry_call(lambda: fetch_json("https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O", timeout=25))
+        otc_found, otc_date = _parse_otc_companies(rows)
     except NETWORK_ERRORS as exc:
-        notes.append(f"上櫃公司產業別讀不到，這次只看上市（{exc}）")
+        notes.append(f"上櫃公司產業別主來源讀不到（{exc}）")
+    if len(otc_found) < OTC_MIN_UNIVERSE:
+        try:
+            text = _retry_call(lambda: fetch_text("https://mopsfin.twse.com.tw/opendata/t187ap03_O.csv", timeout=30))
+            otc_found, otc_date = _parse_otc_csv(text)
+            if len(otc_found) >= OTC_MIN_UNIVERSE:
+                notes.append(f"上櫃公司名單改用公開資訊觀測站 CSV，資料日 {otc_date or '未標示'}。")
+        except NETWORK_ERRORS as exc:
+            notes.append(f"上櫃公司名單備援 CSV 也讀不到（{exc}）")
+    disk = _read_company_disk()
+    if len(found) < LISTED_MIN_UNIVERSE and disk:
+        for code, info in (disk.get("companies") or {}).items():
+            if info.get("ex") == "tse" and code not in found:
+                found[code] = info
+        listed_date = disk.get("listed_date") or disk.get("saved_at") or ""
+        notes.append(f"上市名單改用上次完整資料，日期 {listed_date or '未標示'}。")
+    if len(otc_found) < OTC_MIN_UNIVERSE and disk:
+        for code, info in (disk.get("companies") or {}).items():
+            if info.get("ex") == "otc" and code not in found and code not in otc_found:
+                otc_found[code] = info
+        otc_date = disk.get("otc_date") or disk.get("saved_at") or ""
+        notes.append(f"上櫃名單改用上次完整資料，日期 {otc_date or '未標示'}。")
+    for code, info in otc_found.items():
+        if code not in found:
+            found[code] = info
+    listed_n, otc_n = universe_counts(found)
+    if listed_n < LISTED_MIN_UNIVERSE:
+        notes.append(f"上市名單不足，目前只有 {listed_n} 檔，不能當成完整上市市場。")
+    if otc_n < OTC_MIN_UNIVERSE:
+        notes.append(f"缺上櫃資料，目前只有 {otc_n} 檔，族群排行暫不可用。")
     if not found:
         raise RuntimeError("讀不到公司產業別。" + " ".join(notes))
+    if universe_complete(found):
+        _write_company_disk(found, listed_date, otc_date)
     return found, notes
+
+
+def get_companies() -> tuple[dict[str, dict], list[str]]:
+    """Return a company universe. Incomplete lists are not kept for the long TTL."""
+    global _COMPANY_MEM
+    now = time.time()
+    with _COMPANY_LOCK:
+        if _COMPANY_MEM and now - _COMPANY_MEM[0] < COMPANY_TTL and universe_complete(_COMPANY_MEM[1]):
+            return _COMPANY_MEM[1], list(_COMPANY_MEM[2])
+    companies, notes = load_companies()
+    if universe_complete(companies):
+        with _COMPANY_LOCK:
+            _COMPANY_MEM = (time.time(), companies, list(notes))
+    return companies, notes
 
 
 def _mis_price(item: dict) -> float:
@@ -416,9 +568,18 @@ def coverage_report(companies: dict[str, dict], quotes: dict[str, dict], failed_
     requested = len(companies)
     received = len(quotes)
     ratio = (received / requested) if requested else 0.0
-    listed_ratio = (listed_got / listed_req) if listed_req else 1.0
-    otc_ratio = (otc_got / otc_req) if otc_req else 1.0
-    trustworthy = requested > 0 and ratio >= COVERAGE_MIN_RATIO and listed_ratio >= COVERAGE_MIN_LISTED
+    listed_missing = listed_req < LISTED_MIN_UNIVERSE
+    otc_missing = otc_req < OTC_MIN_UNIVERSE
+    listed_ratio = (listed_got / listed_req) if listed_req else 0.0
+    otc_ratio = (otc_got / otc_req) if otc_req else 0.0
+    trustworthy = (
+        requested > 0
+        and not listed_missing
+        and not otc_missing
+        and ratio >= COVERAGE_MIN_RATIO
+        and listed_ratio >= COVERAGE_MIN_LISTED
+        and otc_ratio >= 0.75
+    )
     return {
         "requested": requested,
         "received": received,
@@ -429,6 +590,10 @@ def coverage_report(companies: dict[str, dict], quotes: dict[str, dict], failed_
         "ratio": round(ratio, 4),
         "listed_ratio": round(listed_ratio, 4),
         "otc_ratio": round(otc_ratio, 4),
+        "listed_missing": listed_missing,
+        "otc_missing": otc_missing,
+        "listed_status": "missing" if listed_missing else "ok",
+        "otc_status": "missing" if otc_missing else "ok",
         "failed_batches": failed_batches,
         "batch_count": batch_count,
         "trustworthy": bool(trustworthy),
@@ -534,7 +699,11 @@ def load_live_quotes(
     notes = []
     if failed_batches:
         notes.append(f"有 {failed_batches} 批即時行情沒讀到，名單可能少一些股票")
-    if not coverage["trustworthy"]:
+    if coverage.get("otc_missing"):
+        notes.append("缺上櫃資料，族群排行暫不可用")
+    elif coverage.get("listed_missing"):
+        notes.append("缺上市資料，族群排行暫不可用")
+    elif not coverage["trustworthy"]:
         notes.append(
             "即時行情覆蓋不足："
             f"讀到 {coverage['received']} / {coverage['requested']} 檔"
@@ -546,27 +715,36 @@ def load_live_quotes(
     return quotes, compact_to_iso(stamp[0]), stamp[1], notes, coverage
 
 
-def close_coverage(quotes: dict[str, dict]) -> dict:
-    received = len(quotes)
-    return {
-        "requested": received,
-        "received": received,
-        "listed_requested": received,
-        "listed_received": received,
-        "otc_requested": 0,
-        "otc_received": 0,
-        "ratio": 1.0 if received else 0.0,
-        "listed_ratio": 1.0 if received else 0.0,
-        "otc_ratio": 1.0,
-        "failed_batches": 0,
-        "batch_count": 0,
-        "trustworthy": bool(received),
-        "min_ratio": COVERAGE_MIN_RATIO,
-        "source": "close",
-    }
+def close_coverage(quotes: dict[str, dict], companies: dict[str, dict] | None = None) -> dict:
+    universe = companies or {}
+    if universe:
+        coverage = coverage_report(universe, quotes, failed_batches=0, batch_count=0)
+    else:
+        listed_got = len(quotes)
+        coverage = {
+            "requested": listed_got,
+            "received": listed_got,
+            "listed_requested": listed_got,
+            "listed_received": listed_got,
+            "otc_requested": 0,
+            "otc_received": 0,
+            "ratio": 0.0,
+            "listed_ratio": 0.0,
+            "otc_ratio": 0.0,
+            "listed_missing": True,
+            "otc_missing": True,
+            "listed_status": "unknown",
+            "otc_status": "unknown",
+            "failed_batches": 0,
+            "batch_count": 0,
+            "trustworthy": False,
+            "min_ratio": COVERAGE_MIN_RATIO,
+        }
+    coverage["source"] = "close"
+    return coverage
 
 
-def load_close_quotes() -> tuple[dict[str, dict], str, str, list[str], dict]:
+def load_close_quotes(companies: dict[str, dict] | None = None) -> tuple[dict[str, dict], str, str, list[str], dict]:
     """Last completed session, used when the live MIS snapshot is unreachable."""
     quotes: dict[str, dict] = {}
     notes = ["即時行情讀不到，改顯示前一交易日收盤"]
@@ -616,7 +794,12 @@ def load_close_quotes() -> tuple[dict[str, dict], str, str, list[str], dict]:
         notes.append(f"上櫃收盤讀不到：{exc}")
     if not quotes or not quote_date:
         raise RuntimeError("證交所即時行情讀不到，前一交易日收盤也讀不到")
-    return quotes, quote_date, "收盤", notes, close_coverage(quotes)
+    coverage = close_coverage(quotes, companies)
+    if coverage.get("otc_missing"):
+        notes.append("缺上櫃資料，族群排行暫不可用")
+    elif coverage.get("listed_missing"):
+        notes.append("缺上市資料，族群排行暫不可用")
+    return quotes, quote_date, "收盤", notes, coverage
 
 
 def load_baseline(before_iso: str) -> tuple[dict[str, float], str | None, list[str]]:

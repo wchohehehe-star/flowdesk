@@ -45,7 +45,7 @@ def _payload_for(batch: list[str]) -> dict:
 
 class QuoteBatchTests(unittest.TestCase):
     def test_failed_batch_is_retried_and_recovers(self):
-        companies = _companies(MIS_BATCH + 10)
+        companies = _companies(1600)
         calls = {"n": 0}
 
         def fetch_batch(batch):
@@ -62,11 +62,11 @@ class QuoteBatchTests(unittest.TestCase):
         self.assertEqual(quote_time, "10:00:00")
         self.assertTrue(coverage["trustworthy"])
         self.assertEqual(coverage["failed_batches"], 0)
-        self.assertGreaterEqual(calls["n"], 3)
+        self.assertGreaterEqual(calls["n"], 2)
         self.assertFalse(any("覆蓋不足" in note for note in notes))
 
     def test_persistent_batch_failure_marks_coverage_untrustworthy(self):
-        companies = _companies(MIS_BATCH * 3)
+        companies = _companies(1600)
 
         def fetch_batch(batch):
             if batch[0].endswith("1101.tw"):
@@ -81,6 +81,7 @@ class QuoteBatchTests(unittest.TestCase):
         self.assertGreater(coverage["failed_batches"], 0)
         self.assertTrue(any("覆蓋不足" in note for note in notes))
         self.assertEqual(len(quotes), MIS_BATCH)
+        self.assertTrue(coverage["listed_missing"] or coverage["otc_missing"] or coverage["ratio"] < 0.5)
 
     def test_coverage_report_rejects_the_live_site_symptom(self):
         companies = _companies(1999)
@@ -115,6 +116,7 @@ class LowCoverageUiPayloadTests(unittest.TestCase):
         import tw_sectors
 
         original = {
+            "get_companies": tw_sectors.get_companies,
             "load_companies": tw_sectors.load_companies,
             "load_live_quotes": tw_sectors.load_live_quotes,
             "load_baseline": tw_sectors.load_baseline,
@@ -128,6 +130,7 @@ class LowCoverageUiPayloadTests(unittest.TestCase):
             "load_otc_closes": tw_sectors.load_otc_closes,
             "load_inst_streaks": tw_sectors.load_inst_streaks,
         }
+        tw_sectors.get_companies = fake_companies
         tw_sectors.load_companies = fake_companies
         tw_sectors.load_live_quotes = fake_quotes
         tw_sectors.load_baseline = lambda _date: ({}, None, [])

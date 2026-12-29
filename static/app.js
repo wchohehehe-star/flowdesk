@@ -718,7 +718,11 @@ function renderTw() {
   slider.value = String(days);
   $("#tw-day-label").textContent = `近 ${days} 日`;
   const baseDate = (data.history_dates || [])[days - 1] || data.base_date;
-  $("#headline").textContent = data.rankings_valid === false
+  $("#headline").textContent = data.coverage && data.coverage.otc_missing
+    ? `${session}。缺上櫃資料，族群排行暫不可用。`
+    : data.coverage && data.coverage.listed_missing
+    ? `${session}。缺上市資料，族群排行暫不可用。`
+    : data.rankings_valid === false
     ? `${session}。即時行情覆蓋不足，族群排名先不顯示。`
     : data.has_baseline || days > 1
     ? `${session}，與 ${baseDate || "較早交易日"} 比較各${useThemes ? "主題" : "族群"}分到的成交金額比重。`
@@ -748,11 +752,20 @@ function renderTw() {
   const coverageBox = $("#tw-coverage");
   if (!rankingsValid) {
     coverageBox.hidden = false;
-    coverageBox.textContent =
-      `即時行情覆蓋不足，族群排名目前不可信。讀到 ${coverage.received ?? "?"} / ${coverage.requested ?? "?"} 檔` +
-      `（上市 ${coverage.listed_received ?? "?"} / ${coverage.listed_requested ?? "?"}，` +
-      `上櫃 ${coverage.otc_received ?? "?"} / ${coverage.otc_requested ?? "?"}）。` +
-      "下面的成交金額、漲跌家數和族群長條不要當成全市場結果。";
+    if (coverage.otc_missing) {
+      coverageBox.textContent = "缺上櫃資料，族群排行暫不可用。下面的成交金額和漲跌家數不能當成全市場結果。";
+    } else if (coverage.listed_missing) {
+      coverageBox.textContent = "缺上市資料，族群排行暫不可用。下面的成交金額和漲跌家數不能當成全市場結果。";
+    } else {
+      coverageBox.textContent =
+        `即時行情覆蓋不足，族群排名目前不可信。讀到 ${coverage.received ?? "?"} / ${coverage.requested ?? "?"} 檔` +
+        `（上市 ${coverage.listed_received ?? "?"} / ${coverage.listed_requested ?? "?"}，` +
+        `上櫃 ${coverage.otc_received ?? "?"} / ${coverage.otc_requested ?? "?"}）。` +
+        "下面的成交金額、漲跌家數和族群長條不要當成全市場結果。";
+    }
+  } else if (data.stale) {
+    coverageBox.hidden = false;
+    coverageBox.textContent = `先顯示上次資料（${data.stale_generated_at || data.generated_at}），新資料讀取中。這不是此刻的即時結果。`;
   } else {
     coverageBox.hidden = true;
     coverageBox.textContent = "";
@@ -1405,11 +1418,18 @@ async function load(view, quiet = false) {
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || "讀取失敗");
     state.data[view] = payload;
-    state.stale[view] = false;
+    state.stale[view] = Boolean(payload.stale);
     saveSnapshot(view, payload);
     if (view === state.view) {
       RENDERERS[view]();
-      $("#status").textContent = `更新時間 ${payload.generated_at}`;
+      $("#status").textContent = payload.stale
+        ? `先顯示上次資料（${payload.stale_generated_at || payload.generated_at}），新資料讀取中。`
+        : `更新時間 ${payload.generated_at}`;
+      if (payload.stale) {
+        setTimeout(() => {
+          if (state.view === view) load(view, true);
+        }, 4000);
+      }
     }
   } catch (error) {
     if (view === state.view) {

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import threading
 from datetime import datetime
+from pathlib import Path
 
 from common import CACHE, NETWORK_ERRORS, TW_TZ
 from tw_data import (
     EXCLUDED_INDUSTRIES,
+    get_companies,
     load_baseline,
     load_close_quotes,
     load_companies,
@@ -22,6 +26,10 @@ from tw_data import (
     load_themes,
     load_twii_closes,
 )
+
+SECTOR_LAST = Path(__file__).resolve().parent / ".cache" / "tw_sectors_last.json"
+_REFRESH_LOCK = threading.Lock()
+_REFRESHING = False
 
 LIVE_TTL = 45
 SESSION_OPEN_MINUTE = 9 * 60
@@ -406,7 +414,7 @@ def _futures_or_note(notes: list[str]) -> dict | None:
 
 
 def build_tw_sectors() -> dict:
-    companies, notes = CACHE.get("tw:companies", 6 * 3600, load_companies)
+    companies, notes = get_companies()
     notes = list(notes)
     try:
         quotes, quote_date, quote_time, quote_notes, coverage = CACHE.get(
@@ -415,7 +423,7 @@ def build_tw_sectors() -> dict:
             lambda: load_live_quotes(companies),
         )
     except RuntimeError:
-        quotes, quote_date, quote_time, quote_notes, coverage = load_close_quotes()
+        quotes, quote_date, quote_time, quote_notes, coverage = load_close_quotes(companies)
     notes += quote_notes
     rankings_valid = bool(coverage.get("trustworthy"))
     baseline, base_date, base_notes = CACHE.get(f"tw:baseline:{quote_date}", 3600, lambda: load_baseline(quote_date))
@@ -542,5 +550,61 @@ def build_tw_sectors() -> dict:
     }
 
 
+def _read_sector_snapshot() -> dict | None:
+    if not SECTOR_LAST.exists():
+        return None
+    try:
+        payload = json.loads(SECTOR_LAST.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if payload.get("generated_at") and payload.get("coverage"):
+        return payload
+    return None
+
+
+def _write_sector_snapshot(payload: dict) -> None:
+    if not payload.get("rankings_valid"):
+        return
+    SECTOR_LAST.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        SECTOR_LAST.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _refresh_sectors_background() -> None:
+    global _REFRESHING
+    try:
+        payload = build_tw_sectors()
+        CACHE._items["tw:sectors"] = (__import__("time").time(), payload)
+        _write_sector_snapshot(payload)
+    except Exception as exc:
+        print(f"[tw] background refresh failed: {exc}")
+    finally:
+        with _REFRESH_LOCK:
+            _REFRESHING = False
+
+
 def get_tw_sectors() -> dict:
-    return CACHE.get("tw:sectors", LIVE_TTL, build_tw_sectors)
+    global _REFRESHING
+    fresh = CACHE._fresh("tw:sectors", LIVE_TTL)
+    if fresh:
+        return fresh[1]
+    last = _read_sector_snapshot()
+    if last:
+        with _REFRESH_LOCK:
+            start = not _REFRESHING
+            if start:
+                _REFRESHING = True
+        if start:
+            threading.Thread(target=_refresh_sectors_background, daemon=True).start()
+        stale = dict(last)
+        stale["stale"] = True
+        stale["stale_generated_at"] = last.get("generated_at")
+        notes = list(stale.get("notes") or [])
+        notes.insert(0, f"先顯示上次資料（{last.get('generated_at')}），新資料讀取中。這不是此刻的即時結果。")
+        stale["notes"] = notes
+        return stale
+    payload = CACHE.get("tw:sectors", LIVE_TTL, build_tw_sectors)
+    _write_sector_snapshot(payload)
+    return payload

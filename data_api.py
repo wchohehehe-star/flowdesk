@@ -11,7 +11,7 @@ from datetime import datetime
 from common import CACHE, NETWORK_ERRORS, TW_TZ
 from tw_data import (
     fetch_mis_payload,
-    load_companies,
+    get_companies,
     load_institutions,
     load_live_quotes,
 )
@@ -225,7 +225,7 @@ def build_data_snapshot(symbols: list[str]) -> dict:
     tw = get_tw_sectors()
     us = get_us_sectors()
     screen = get_report()
-    companies, _notes = CACHE.get("tw:companies", 6 * 3600, load_companies)
+    companies, _notes = get_companies()
     live_quotes = {}
     try:
         live_quotes, _d, _t, _n, _c = CACHE.get("tw:live-quotes", 45, lambda: load_live_quotes(companies))
@@ -251,7 +251,16 @@ def build_data_snapshot(symbols: list[str]) -> dict:
             lookups[symbol] = {"symbol": symbol, "available": False, "reason": "代號格式不支援"}
 
     coverage = tw.get("coverage") or {}
-    quality = "ok" if tw.get("rankings_valid") else "low_coverage"
+    if coverage.get("otc_missing"):
+        quality = "otc_missing"
+    elif coverage.get("listed_missing"):
+        quality = "listed_missing"
+    elif tw.get("stale"):
+        quality = "stale"
+    elif tw.get("rankings_valid"):
+        quality = "ok"
+    else:
+        quality = "low_coverage"
     return {
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "timezone": "Asia/Taipei",
@@ -266,6 +275,8 @@ def build_data_snapshot(symbols: list[str]) -> dict:
         "quality": {
             "status": quality,
             "tw_rankings_valid": bool(tw.get("rankings_valid")),
+            "tw_stale": bool(tw.get("stale")),
+            "tw_stale_generated_at": tw.get("stale_generated_at"),
             "tw_coverage": coverage,
             "notes": list(tw.get("notes") or []) + inst_notes,
         },
