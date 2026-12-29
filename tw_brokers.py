@@ -445,9 +445,7 @@ def build_broker_report(code: str, broker_limit: int = 12, top_days: int = 30) -
             continue
         ev = _eval_broker(b, h, bars, idx_by_date, bench_bars, bench_idx)
         ev.update(_eval_dormant(b, h, bars, idx_by_date, bench_bars, bench_idx))
-        thresh = ev.get("big_thresh3") or 1
-        big_dates = [row["date"] for row in h if row.get("net", 0) >= thresh]
-        ev["last_big_date"] = max(big_dates) if big_dates else ""
+        ev["last_big_date"], ev["last_big_net"] = latest_large_buy(h, ev.get("big_thresh3") or 1)
         results.append(ev)
     results.sort(
         key=lambda r: (
@@ -478,8 +476,17 @@ WIN_METRIC_KEYS = (
 )
 
 
+def latest_large_buy(rows: list[dict], thresh: int) -> tuple[str, int | None]:
+    """Latest fetched row whose net buy meets the large-buy threshold."""
+    hits = [row for row in rows if (row.get("net") or 0) >= thresh and row.get("date")]
+    if not hits:
+        return "", None
+    latest = max(hits, key=lambda row: str(row.get("date")))
+    return str(latest.get("date")), int(latest.get("net"))
+
+
 def _event_date(row: dict) -> str:
-    return str(row.get("last_big_date") or row.get("last_buy_date") or row.get("signal_date") or row.get("last_date") or "")
+    return str(row.get("last_big_date") or "")
 
 
 def _observation_count(row: dict) -> int:
@@ -493,7 +500,8 @@ def public_observation_row(row: dict, kind: str) -> dict:
             "name": row.get("name"),
             "broker": row.get("name"),
             "last_big_date": row.get("last_big_date") or "",
-            "shares": row.get("recent_5d"),
+            "day_net": row.get("last_big_net"),
+            "recent_5d": row.get("recent_5d"),
             "observations": _observation_count(row),
             "b": row.get("b") or "",
             "bhid": row.get("bhid") or "",
@@ -503,8 +511,9 @@ def public_observation_row(row: dict, kind: str) -> dict:
         "name": row.get("name"),
         "sector": row.get("sector"),
         "broker": row.get("broker"),
-        "last_big_date": _event_date(row),
-        "shares": row.get("recent_5d") if row.get("recent_5d") is not None else row.get("recent_1d"),
+        "last_big_date": row.get("last_big_date") or "",
+        "day_net": row.get("last_big_net"),
+        "recent_5d": row.get("recent_5d"),
         "observations": _observation_count(row),
         "b": row.get("b") or "",
         "bhid": row.get("bhid") or "",
@@ -731,6 +740,7 @@ def build_broker_observation_scan(limit: int = 12) -> dict:
                 "b": broker.get("b", ""),
                 "bhid": broker.get("bhid", ""),
                 "last_big_date": broker.get("last_big_date") or "",
+                "last_big_net": broker.get("last_big_net"),
                 "recent_5d": broker.get("recent_5d"),
                 "big_n3": broker.get("big_n3"),
             })
@@ -893,6 +903,7 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str, bars_cache: dict, 
     recent_3d = sum(r["net"] for r in rows[:3])
     recent_5d = sum(r["net"] for r in rows[:5])
     thresh = pair.get("big_thresh3") or 1
+    last_big_date, last_big_net = latest_large_buy(rows, thresh)
     buy_pos = [i for i, r in enumerate(rows) if r["net"] > 0]
     quiet_gap = None
     if buy_pos:
@@ -939,6 +950,8 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str, bars_cache: dict, 
         "sample_too_small": int(sample_n) < SAMPLE_MIN,
         "pair_status": pair_sample_status(sample_n),
         "last_date": recent_1d_date,
+        "last_big_date": last_big_date,
+        "last_big_net": last_big_net,
         "recent_1d": recent_1d,
         "recent_3d": recent_3d,
         "recent_5d": recent_5d,

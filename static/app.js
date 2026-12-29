@@ -1406,7 +1406,8 @@ function observationColumns(withStock) {
   columns.push(
     { label: "分點", render: (r) => r.broker || r.name || "—" },
     { label: "最近大買", render: (r) => r.last_big_date || "—" },
-    { label: "張數", num: true, render: (r) => (r.shares == null ? "—" : `${Number(r.shares).toLocaleString("zh-Hant")} 張`) },
+    { label: "當日買超", num: true, render: (r) => (r.day_net == null ? "—" : `${Number(r.day_net).toLocaleString("zh-Hant")} 張`) },
+    { label: "近5日淨買", num: true, render: (r) => (r.recent_5d == null ? "—" : `${Number(r.recent_5d).toLocaleString("zh-Hant")} 張`) },
     { label: "觀察次數", num: true, render: (r) => (r.observations == null ? "—" : String(r.observations)) }
   );
   return columns;
