@@ -138,11 +138,14 @@ class BrowserLoginTests(unittest.TestCase):
                 elif length == 127 and len(data) >= 10:
                     length = int.from_bytes(data[2:10], "big")
                     start = 10
-                if length < 126 or start > 2:
-                    if len(data) >= start + length:
-                        payload = data[start : start + length]
-                        self.ws_buf = data[start + length :]
-                        return json.loads(payload.decode())
+                header_ready = (data[1] & 0x7F) < 126 or start > 2
+                if header_ready and len(data) >= start + length:
+                    opcode = data[0] & 0x0F
+                    payload = data[start : start + length]
+                    self.ws_buf = data[start + length :]
+                    if opcode != 1:
+                        continue
+                    return json.loads(payload.decode())
             chunk = self.sock.recv(65536)
             if not chunk:
                 return None
@@ -208,6 +211,16 @@ class BrowserLoginTests(unittest.TestCase):
         sock.close()
         raise RuntimeError("no CDP response")
 
+    def wait_for_path(self, path: str, timeout: float = 5):
+        deadline = time.time() + timeout
+        seen = ""
+        while time.time() < deadline:
+            seen = self.evaluate("location.pathname") or ""
+            if seen == path:
+                return seen
+            time.sleep(0.1)
+        self.fail(f"expected {path}, last path was {seen}")
+
     def evaluate(self, expression: str):
         result = self.cdp("Runtime.evaluate", {"expression": expression, "awaitPromise": True, "returnByValue": True})
         return result.get("result", {}).get("result", {}).get("value")
@@ -216,8 +229,7 @@ class BrowserLoginTests(unittest.TestCase):
         self.cdp("Page.enable")
         self.cdp("Runtime.enable")
         self.cdp("Page.navigate", {"url": self.base + "/"})
-        time.sleep(0.6)
-        self.assertIn("/login", self.evaluate("location.pathname + location.search"))
+        self.wait_for_path("/login")
         self.evaluate(
             "document.querySelector('#password').value = 'wrong-password';"
             "document.querySelector('form').submit();"
@@ -232,11 +244,9 @@ class BrowserLoginTests(unittest.TestCase):
         self.assertEqual(self.evaluate("location.pathname"), "/")
         self.assertIn("資金流向", self.evaluate("document.body.innerText"))
         self.evaluate("document.querySelector('form.logout').submit();")
-        time.sleep(0.8)
-        self.assertIn("/login", self.evaluate("location.pathname"))
+        self.wait_for_path("/login")
         self.cdp("Page.navigate", {"url": self.base + "/"})
-        time.sleep(0.6)
-        self.assertIn("/login", self.evaluate("location.pathname"))
+        self.wait_for_path("/login")
 
 
 if __name__ == "__main__":

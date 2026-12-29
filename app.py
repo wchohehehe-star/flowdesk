@@ -462,8 +462,36 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def load_published_snapshot() -> None:
+    """Read the public data-branch snapshot. Failure leaves the old cold-start path."""
+    import urllib.request
+
+    from board_snapshot import parse_snapshot_bytes
+    from tw_sectors import adopt_published_snapshot
+
+    url = os.environ.get(
+        "FLOWDESK_SNAPSHOT_URL",
+        "https://raw.githubusercontent.com/wchohehehe-star/flowdesk/data/tw_board.json",
+    )
+    if os.environ.get("FLOWDESK_SNAPSHOT_DISABLE") == "1":
+        return
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "flowdesk-snapshot"})
+        with urllib.request.urlopen(request, timeout=3) as response:
+            raw = response.read(8 * 1024 * 1024 + 1)
+        payload, reason = parse_snapshot_bytes(raw)
+        if not payload:
+            print(f"[snapshot] ignored: {reason}")
+            return
+        adopt_published_snapshot(payload)
+        print(f"[snapshot] loaded {payload.get('quote_date')} {payload.get('generated_at')}")
+    except Exception as exc:
+        print(f"[snapshot] fallback to live build: {exc}")
+
+
 def main():
     url = f"http://{HOST}:{PORT}"
+    load_published_snapshot()
     open_browser = os.environ.get("FLOWDESK_NO_BROWSER") != "1" and HOST in {"127.0.0.1", "localhost"}
     try:
         server = Server((HOST, PORT), Handler)

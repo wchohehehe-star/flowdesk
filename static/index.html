@@ -25,7 +25,8 @@
   </header>
 
   <nav class="tabs" aria-label="市場">
-    <button type="button" class="tab active" data-view="tw">台股族群</button>
+    <button type="button" class="tab active" data-view="home">首頁</button>
+    <button type="button" class="tab" data-view="tw">台股族群</button>
     <button type="button" class="tab" data-view="us">美股族群</button>
     <button type="button" class="tab" data-view="screen">台股法人名單</button>
     <button type="button" class="tab" data-view="brokers">分點勝率</button>
@@ -35,7 +36,17 @@
   <p class="notice">這裡看的是成交金額或成交量的相對變化，不是實際量到的資金進出，也不是買進或賣出訊號。這是研究篩選，不預測報酬。</p>
 
   <main>
-    <section id="view-tw" class="view">
+    <section id="view-home" class="view">
+      <p class="coverage-banner" id="home-banner" hidden></p>
+      <section class="home-card" id="home-market"></section>
+      <div class="home-groups">
+        <section class="home-card" id="home-strong"></section>
+        <section class="home-card" id="home-weak"></section>
+      </div>
+      <section class="home-card" id="home-watch"></section>
+    </section>
+
+    <section id="view-tw" class="view" hidden>
       <p class="coverage-banner" id="tw-coverage" hidden></p>
       <div class="temp-bar" id="tw-temp"></div>
       <div class="temp-bar" id="tw-position"></div>
@@ -60,7 +71,11 @@
         <div class="flow-box"><h2>資金移出</h2><p class="muted">成交金額比重下降，而且價格也在跌。不是實際量到的資金流出。</p><ol id="tw-out"></ol></div>
       </div>
       <div class="detail" id="tw-detail"></div>
-      <ul class="notes" id="tw-notes"></ul>
+      <details class="notes-box" id="tw-notes-box">
+        <summary>資料說明</summary>
+        <ul class="notes" id="tw-notes"></ul>
+      </details>
+      <ul class="notes" id="tw-warnings"></ul>
     </section>
 
     <section id="view-us" class="view" hidden>

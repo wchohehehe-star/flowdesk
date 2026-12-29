@@ -1,0 +1,58 @@
+name: publish-board
+
+on:
+  schedule:
+    # 16:45, 17:45, 18:45, 20:45, 22:15 Asia/Taipei on weekdays.
+    - cron: "45 8,9,10,12 * * 1-5"
+    - cron: "15 14 * * 1-5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b
+        with:
+          python-version: "3.12"
+      - name: Fetch the previous snapshot before building
+        run: |
+          set -euo pipefail
+          rm -f /tmp/previous_tw_board.json
+          if git fetch origin data && git show origin/data:tw_board.json > /tmp/previous_tw_board.json; then
+            echo "previous snapshot loaded"
+          else
+            rm -f /tmp/previous_tw_board.json
+            echo "no previous snapshot"
+          fi
+      - name: Build and validate the after-close board
+        run: python3 publish_board.py
+      - name: Publish the snapshot to the data branch
+        run: |
+          set -euo pipefail
+          if [ ! -f tw_board.json ]; then
+            echo "no new snapshot to publish"
+            exit 0
+          fi
+          cp tw_board.json /tmp/tw_board.json
+          git config user.name "github-actions"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch origin data; then
+            git checkout -B data origin/data
+          else
+            git checkout --orphan data
+            git rm -rf . || true
+          fi
+          cp /tmp/tw_board.json tw_board.json
+          git add tw_board.json
+          if git diff --cached --quiet; then
+            echo "snapshot unchanged"
+            exit 0
+          fi
+          git commit -m "Publish validated after-close board snapshot"
+          git push origin data

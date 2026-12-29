@@ -896,6 +896,7 @@ def build_tw_sectors() -> dict:
         "institutions_listed_date": inst_status.get("listed_date") or None,
         "institutions_otc_date": inst_status.get("otc_date") or None,
         "institution_version": inst_status.get("version") or 0,
+        "institutions_read_at": inst_status.get("read_at") or None,
         "institutions_listed_count": inst_status.get("listed_count") or 0,
         "institutions_otc_count": inst_status.get("otc_count") or 0,
         "institution_matched_listed": matched_listed,
@@ -992,6 +993,7 @@ def build_tw_sectors() -> dict:
         "institutions_listed_date": inst_status.get("listed_date") or None,
         "institutions_otc_date": inst_status.get("otc_date") or None,
         "institution_version": inst_status.get("version") or 0,
+        "institutions_read_at": inst_status.get("read_at") or None,
         "institutions_listed_count": inst_status.get("listed_count") or 0,
         "institutions_otc_count": inst_status.get("otc_count") or 0,
         "institution_matched_listed": matched_listed,
@@ -1158,6 +1160,7 @@ def apply_same_day_institutions(payload: dict | None) -> dict | None:
         "institutions_listed_date": status.get("listed_date") or None,
         "institutions_otc_date": status.get("otc_date") or None,
         "institution_version": status.get("version") or 0,
+        "institutions_read_at": status.get("read_at") or None,
         "institutions_listed_count": status.get("listed_count") or 0,
         "institutions_otc_count": status.get("otc_count") or 0,
         "institution_matched_listed": matched_listed,
@@ -1367,6 +1370,10 @@ def choose_snapshot(current: dict | None, incoming: dict | None) -> dict | None:
         return current
     if _coverage_received(incoming) == _coverage_received(current) and _board_richness(incoming) > _board_richness(current):
         return incoming
+    if current.get("has_institutions") and not incoming.get("has_institutions"):
+        return current
+    if (current.get("coverage") or {}).get("trustworthy") and not (incoming.get("coverage") or {}).get("trustworthy"):
+        return current
     if _coverage_received(incoming) < _coverage_received(current):
         kept = dict(current)
         notes = [
@@ -1662,13 +1669,48 @@ def _after_close_complete(payload: dict | None) -> bool:
     if payload.get("quote_date") != datetime.now(TW_TZ).date().isoformat():
         return False
     coverage = payload.get("coverage") or {}
-    quotes_ok = bool(coverage.get("trustworthy")) and (coverage.get("otc_source") in {"official_close", "mis_fallback", None} or coverage.get("received"))
+    quotes_ok = bool(coverage.get("trustworthy")) and coverage.get("otc_source") == "official_close"
     return bool(payload.get("has_institutions") and quotes_ok and payload.get("quote_time") == "收盤")
+
+
+def adopt_published_snapshot(payload: dict) -> dict:
+    """Show a validated published board immediately and refresh in the background."""
+    from board_snapshot import prepare_snapshot_board
+
+    today = datetime.now(TW_TZ).date().isoformat()
+    board = complete_board(prepare_snapshot_board(payload, today, not _after_close_now()))
+    if _section_ready(board.get("position")):
+        _remember_position(board.get("quote_date") or "", board.get("position"), board.get("generated_at") or "")
+    with _BOARD_LOCK:
+        _BOARD["payload"] = board
+        _BOARD["status"] = "ready"
+        _BOARD["error"] = ""
+        _BOARD["updated_at"] = board.get("generated_at")
+    CACHE._items["tw:sectors"] = (__import__("time").time(), board)
+    _start_refresh()
+    return board
+
+
+def _maybe_revise_institutions(day_iso: str) -> None:
+    from tw_data import institutions_revision_due, refresh_revised_institutions
+
+    if not institutions_revision_due(day_iso):
+        return
+
+    def _run():
+        try:
+            if refresh_revised_institutions(day_iso):
+                _on_institutions_ready(day_iso)
+        except Exception as exc:
+            print(f"[tw] institution revision failed: {exc}")
+
+    threading.Thread(target=_run, daemon=True).start()
 
 
 def get_tw_sectors() -> dict:
     fresh = CACHE._fresh("tw:sectors", LIVE_TTL)
     if fresh and _after_close_complete(fresh[1]):
+        _maybe_revise_institutions(fresh[1].get("quote_date") or "")
         return fresh[1]
     if fresh:
         return fresh[1]
