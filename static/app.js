@@ -59,9 +59,11 @@ const state = {
   twDays: 1,
   screenList: "suitable",
   stale: {},
+  loadFailed: {},
   pollTimer: null,
   pollDelay: 2500,
 };
+const inflightLoads = {};
 
 const SNAPSHOT_KEY = "flowdesk_last_snapshot_v1";
 const SNAPSHOT_VIEWS = ["tw", "us", "screen", "brokersMonitor", "brokersScan", "brokersSingle"];
@@ -1633,7 +1635,17 @@ function syncRefreshButton() {
 async function load(view, quiet = false) {
   const board = view === "home" || view === "tw";
   const loadingKey = board ? "tw" : view;
-  if (state.loading[loadingKey]) return;
+  if (inflightLoads[loadingKey]) return inflightLoads[loadingKey];
+  const pending = loadNow(view, quiet, board, loadingKey);
+  inflightLoads[loadingKey] = pending;
+  try {
+    return await pending;
+  } finally {
+    if (inflightLoads[loadingKey] === pending) delete inflightLoads[loadingKey];
+  }
+}
+
+async function loadNow(view, quiet, board, loadingKey) {
   state.loading[loadingKey] = true;
   syncRefreshButton();
   const previous = board ? (state.data.home || state.data.tw) : state.data[view];
@@ -1659,11 +1671,14 @@ async function load(view, quiet = false) {
       };
     }
     state.data[view] = payload;
+    state.loadFailed[loadingKey] = false;
     if (board) {
       state.data.home = payload;
       state.data.tw = payload;
       state.stale.home = Boolean(payload.stale);
       state.stale.tw = Boolean(payload.stale);
+      state.loadFailed.home = false;
+      state.loadFailed.tw = false;
     } else {
       state.stale[view] = Boolean(payload.stale);
     }
@@ -1686,6 +1701,11 @@ async function load(view, quiet = false) {
       }
     }
   } catch (error) {
+    state.loadFailed[loadingKey] = true;
+    if (board) {
+      state.loadFailed.home = true;
+      state.loadFailed.tw = true;
+    }
     if (view === state.view || (board && (state.view === "home" || state.view === "tw"))) {
       $("#status").textContent = previous
         ? `先顯示上次資料（${previous.generated_at}），新資料讀取中。更新失敗：${error.message}`
@@ -1697,6 +1717,16 @@ async function load(view, quiet = false) {
     syncRefreshButton();
     renderLive();
   }
+}
+
+function watchStatusAfterLoad() {
+  if (state.loadFailed.tw || state.loadFailed.us || !state.data.tw || !state.data.us) {
+    return "更新失敗，仍顯示上次自選資料。";
+  }
+  if (state.stale.tw || state.stale.us) {
+    return "先顯示上次自選資料，新資料讀取中。";
+  }
+  return "自選股已更新。";
 }
 
 function show(view) {
@@ -1747,9 +1777,7 @@ function show(view) {
       ]).then(() => {
         if (state.view !== "watch") return;
         renderWatch();
-        $("#status").textContent = state.stale.tw || state.stale.us
-          ? "更新失敗，仍顯示上次自選資料。"
-          : "自選股已更新。";
+        $("#status").textContent = watchStatusAfterLoad();
       });
     }
     renderLive();
@@ -1851,9 +1879,7 @@ $("#refresh").addEventListener("click", () => {
     Promise.all([load("tw", true), load("us", true)]).then(() => {
       if (state.view !== "watch") return;
       renderWatch();
-      $("#status").textContent = state.stale.tw || state.stale.us
-        ? "更新失敗，仍顯示上次自選資料。"
-        : "自選股已更新。";
+      $("#status").textContent = watchStatusAfterLoad();
     });
   } else load(state.view);
 });

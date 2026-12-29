@@ -73,6 +73,9 @@ function createEnv(options) {
   context.globalThis = context;
   vm.createContext(context);
   vm.runInContext(fs.readFileSync(options.appPath, "utf8"), context);
+  for (const script of options.scripts || []) {
+    vm.runInContext(fs.readFileSync(script, "utf8"), context);
+  }
   vm.runInContext("globalThis.__state = state;", context);
   return {
     context,
