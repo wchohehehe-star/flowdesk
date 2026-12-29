@@ -58,6 +58,28 @@ class SnapshotValidationTests(unittest.TestCase):
         chosen = better_snapshot(current, incomplete)
         self.assertTrue(chosen["has_institutions"])
 
+    def test_equal_quality_prefers_newer_generated_at(self):
+        current = _board(generated_at="2026-12-29 18:10:00")
+        newer = _board(generated_at="2026-12-29 20:50:00")
+        chosen = better_snapshot(current, newer)
+        self.assertEqual(chosen["generated_at"], "2026-12-29 20:50:00")
+
+    def test_official_otc_ranks_above_mis_fallback(self):
+        mis = _board(coverage={"received": 1988, "requested": 1999, "trustworthy": True, "otc_source": "mis_fallback"})
+        official = _board(
+            generated_at="2026-12-29 18:40:00",
+            coverage={"received": 1988, "requested": 1999, "trustworthy": True, "otc_source": "official_close"},
+        )
+        chosen = better_snapshot(mis, official)
+        self.assertEqual(chosen["coverage"]["otc_source"], "official_close")
+        fuller_mis = _board(coverage={"received": 1991, "requested": 1999, "trustworthy": True, "otc_source": "mis_fallback"})
+        fewer_official = _board(
+            generated_at="2026-12-29 20:10:00",
+            coverage={"received": 1964, "requested": 2002, "trustworthy": True, "otc_source": "official_close"},
+        )
+        chosen = better_snapshot(fuller_mis, fewer_official)
+        self.assertEqual(chosen["coverage"]["otc_source"], "official_close")
+
     def test_newer_date_can_replace_older_snapshot(self):
         current = _board()
         newer = _board(quote_date="2026-12-30", generated_at="2026-12-30 18:10:00")

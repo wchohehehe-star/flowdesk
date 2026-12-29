@@ -100,8 +100,13 @@ button:disabled { opacity: 0.6; cursor: wait; }
   padding: 14px 16px;
   margin-top: 12px;
 }
-.home-card h2 { font-size: 20px; margin-bottom: 6px; }
-.home-level { font-size: 28px; font-weight: 700; margin: 4px 0; }
+.home-card { padding: 10px 12px; margin-top: 8px; }
+.home-card h2 { font-size: 18px; margin-bottom: 4px; }
+.home-metrics { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: baseline; }
+.home-metrics strong { font-size: 26px; }
+.home-reason { margin: 4px 0 0; font-size: 14px; line-height: 1.4; }
+.top { padding-top: 12px; }
+.notice { margin-top: 8px; padding: 8px 12px; }
 .home-groups { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .home-row {
   display: grid;

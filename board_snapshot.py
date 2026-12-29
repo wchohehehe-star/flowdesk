@@ -77,6 +77,7 @@ def snapshot_quality(payload: dict | None) -> tuple:
     return (
         1 if payload.get("has_institutions") is True else 0,
         1 if coverage.get("trustworthy") is True else 0,
+        1 if coverage.get("otc_source") == "official_close" else 0,
         _coverage_received(payload),
         1 if payload.get("status") == "ready" else 0,
     )
@@ -92,7 +93,13 @@ def better_snapshot(current: dict | None, incoming: dict | None) -> dict | None:
         return incoming
     if (incoming.get("quote_date") or "") < (current.get("quote_date") or ""):
         return current
-    if snapshot_quality(incoming) > snapshot_quality(current):
+    incoming_quality = snapshot_quality(incoming)
+    current_quality = snapshot_quality(current)
+    if incoming_quality > current_quality:
+        return incoming
+    if incoming_quality < current_quality:
+        return current
+    if (incoming.get("generated_at") or "") > (current.get("generated_at") or ""):
         return incoming
     return current
 

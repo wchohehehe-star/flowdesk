@@ -29,6 +29,8 @@ def main() -> int:
     chosen = better_snapshot(previous, document)
     if chosen is not document:
         print("kept existing same-date snapshot because the new board is worse")
+        if OUT.exists():
+            OUT.unlink()
         return 0
     OUT.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
     print(f"wrote {OUT} quote_date={document.get('quote_date')} generated_at={document.get('generated_at')}")

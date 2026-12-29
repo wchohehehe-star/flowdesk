@@ -255,6 +255,9 @@ def set_institution_hook(hook) -> None:
     _INST_HOOK = hook
 
 
+INST_REVISE_SECONDS = 20 * 60
+
+
 def _snapshot_from_kept(kept: dict) -> dict:
     listed = dict(kept.get("listed") or {})
     otc = dict(kept.get("otc") or {})
@@ -273,6 +276,9 @@ def _snapshot_from_kept(kept: dict) -> dict:
         "listed_count": len(listed),
         "otc_count": len(otc),
         "version": int(kept.get("version") or 0),
+        "listed_read_at": kept.get("listed_read_at") or "",
+        "otc_read_at": kept.get("otc_read_at") or "",
+        "read_at": max(kept.get("listed_read_at") or "", kept.get("otc_read_at") or ""),
     }
 
 
@@ -311,19 +317,27 @@ def institution_status(day_iso: str) -> dict:
         "listed_count": snapshot["listed_count"],
         "otc_count": snapshot["otc_count"],
         "version": snapshot["version"],
+        "read_at": snapshot.get("read_at") or "",
     }
 
 
 def _remember_institutions(day_iso: str, market: str, inst_date: str, flows: dict) -> None:
     if inst_date != day_iso or not flows:
-        return
+        return False
     global _INST_VERSION
     with _INST_LOCK:
         slot = _INST_KEEP.setdefault(day_iso, {})
+        previous = slot.get(market) or {}
+        if previous and len(flows) < len(previous):
+            return False
+        changed = previous != flows
         slot[market] = dict(flows)
         slot[f"{market}_date"] = inst_date
-        _INST_VERSION += 1
-        slot["version"] = _INST_VERSION
+        slot[f"{market}_read_at"] = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        if changed or not previous:
+            _INST_VERSION += 1
+            slot["version"] = _INST_VERSION
+        return changed or not previous
 
 
 def _fetch_institution_market(day_iso: str, market: str) -> tuple[dict, str]:
@@ -336,8 +350,47 @@ def _fetch_institution_market(day_iso: str, market: str) -> tuple[dict, str]:
         return {}, f"{label}法人資料暫時讀不到（{exc}）"
     if inst_date != day_iso or not flows:
         return {}, f"{label}法人資料尚未公布"
-    _remember_institutions(day_iso, market, inst_date, flows)
+    kept = institution_snapshot(day_iso)
+    previous = kept["listed"] if market == "listed" else kept["otc"]
+    accepted = _remember_institutions(day_iso, market, inst_date, flows)
+    if previous and not accepted and len(flows) < len(previous):
+        return previous, ""
     return flows, ""
+
+
+def institutions_revision_due(day_iso: str) -> bool:
+    if not day_iso or day_iso != datetime.now(TW_TZ).date().isoformat():
+        return False
+    now = datetime.now(TW_TZ)
+    if now.hour < 16 or now.hour >= 23:
+        return False
+    snapshot = institution_snapshot(day_iso)
+    if not snapshot.get("complete"):
+        return False
+    stamp = snapshot.get("read_at") or ""
+    if not stamp:
+        return True
+    try:
+        read_at = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=TW_TZ)
+    except ValueError:
+        return True
+    return (now - read_at).total_seconds() >= INST_REVISE_SECONDS
+
+
+def refresh_revised_institutions(day_iso: str) -> bool:
+    """Re-read both markets. Keep the previous copy if the new one is empty or shorter."""
+    if not day_iso:
+        return False
+    changed = False
+    for market in ("listed", "otc"):
+        before = institution_snapshot(day_iso)
+        kept_count = before["listed_count"] if market == "listed" else before["otc_count"]
+        flows, _note = _fetch_institution_market(day_iso, market)
+        after = institution_snapshot(day_iso)
+        new_count = after["listed_count"] if market == "listed" else after["otc_count"]
+        if flows and new_count >= kept_count and after.get("version") != before.get("version"):
+            changed = True
+    return changed
 
 
 def retry_missing_institutions(day_iso: str) -> None:
@@ -667,14 +720,8 @@ def _refresh_companies_background() -> None:
 
 
 def _mis_price(item: dict) -> float:
-    price = parse_number(item.get("z"))
-    if price > 0:
-        return price
-    for key in ("b", "a"):
-        price = parse_number(str(item.get(key) or "").split("_")[0])
-        if price > 0:
-            return price
-    return parse_number(item.get("y"))
+    """Last trade only. A bid, ask, or yesterday close is not a trade price."""
+    return parse_number(item.get("z"))
 
 
 def _pace_mis(sleeper=time.sleep) -> None:
@@ -861,6 +908,7 @@ def load_live_quotes(
             retried += len(pending)
             print(f"[mis] retrying {len(pending)} failed batches after attempt {attempt}")
             sleeper(2)
+    no_last_trade = [code for code in companies if code not in quotes]
     missing = [f"{info['ex']}_{code}.tw" for code, info in companies.items() if code not in quotes]
     if missing:
         print(f"[mis] retrying {len(missing)} missing symbols")
@@ -907,6 +955,9 @@ def load_live_quotes(
             "全市場成交、漲跌家數和族群排名目前不可信。"
         )
     coverage["retried"] = retried
+    coverage["no_last_trade"] = sum(1 for code in companies if code not in quotes)
+    if coverage["no_last_trade"]:
+        notes.append(f"有 {coverage['no_last_trade']} 檔沒有最後成交價，沒有算進漲跌家數、漲跌和買賣壓。")
     return quotes, compact_to_iso(stamp[0]), stamp[1], notes, coverage
 
 
@@ -1028,27 +1079,20 @@ def start_official_otc_fetch(day: date, companies: dict[str, dict], on_ready=Non
     def _run():
         global _OTC_OFFICIAL_RUNNING
         try:
-            otc_date, values, closes = load_otc_session(day)
-            if otc_date != day.isoformat() or not closes:
+            otc_date, rows = load_otc_official(day)
+            if otc_date != day.isoformat() or not rows:
                 return
-            prev_closes = {}
-            for prev_day in recent_days(8, day - timedelta(days=1)):
-                session = load_session(prev_day)
-                if session and session.get("closes"):
-                    prev_closes = session["closes"]
-                    break
             otc_quotes = {}
-            for code, close in closes.items():
-                prev = prev_closes.get(code) or close
-                otc_quotes[code] = {
-                    "price": close,
-                    "prev": prev,
-                    "open": None,
-                    "high": close,
-                    "low": close,
-                    "value": values.get(code) or 0,
-                    "source": "official_close",
-                }
+            for row in rows:
+                previous = row["close"] - row["change"]
+                otc_quotes[row["code"]] = _quote_from_close(
+                    row["close"],
+                    (row["change"] / previous * 100) if previous else 0.0,
+                    row["trade_value"],
+                    high=row["high"],
+                    low=row["low"],
+                    open_price=row["open"],
+                )
             remember_official_close(day.isoformat(), "otc", otc_quotes, "official_close")
             if on_ready:
                 on_ready()
@@ -1097,20 +1141,40 @@ def load_official_close(day: date, companies: dict[str, dict], on_listed=None, o
         otc_source = "official_close"
         notes.append(f"上櫃官方收盤沿用已核對的 {otc_date} 資料，沒有重抓。")
     else:
-        start_official_otc_fetch(day, companies, on_ready=on_official)
-        notes.append("上櫃官方收盤改在背景讀取，不擋住族群排行。")
         try:
-            fallback = load_otc_mis_fallback(day.isoformat(), companies)
-        except NETWORK_ERRORS as fallback_exc:
-            fallback = {}
-            notes.append(f"上櫃 MIS 備援讀不到（{fallback_exc}）")
-        if fallback:
-            quotes.update(fallback)
-            otc_date = day.isoformat()
-            otc_source = "mis_fallback"
-            notes.append("上櫃先用 MIS 最後行情。這不是櫃買官方收盤統計。官方檔到了會再換上，且不會用比較少的檔數蓋掉這份。")
+            otc_date, rows = load_otc_official(day)
+            otc_quotes = {}
+            for row in rows:
+                previous = row["close"] - row["change"]
+                otc_quotes[row["code"]] = _quote_from_close(
+                    row["close"],
+                    (row["change"] / previous * 100) if previous else 0.0,
+                    row["trade_value"],
+                    high=row["high"],
+                    low=row["low"],
+                    open_price=row["open"],
+                )
+            quotes.update(otc_quotes)
+            otc_source = "official_close"
+            remember_official_close(day.isoformat(), "otc", otc_quotes, "official_close")
             if on_otc:
                 on_otc(dict(quotes), otc_date, list(notes))
+        except NETWORK_ERRORS as exc:
+            notes.append(f"上櫃官方收盤尚未取得（{exc}）")
+            start_official_otc_fetch(day, companies, on_ready=on_official)
+        if otc_source != "official_close":
+            try:
+                fallback = load_otc_mis_fallback(day.isoformat(), companies)
+            except NETWORK_ERRORS as fallback_exc:
+                fallback = {}
+                notes.append(f"上櫃 MIS 備援讀不到（{fallback_exc}）")
+            if fallback:
+                quotes.update(fallback)
+                otc_date = day.isoformat()
+                otc_source = "mis_fallback"
+                notes.append("上櫃先用 MIS 最後成交價。沒有最後成交價的股票不算進漲跌。這不是櫃買官方收盤統計，官方檔到了會再換上。")
+                if on_otc:
+                    on_otc(dict(quotes), otc_date, list(notes))
     if listed_date and otc_source == "mis_fallback":
         notes.append(f"目前顯示 {listed_date} 上市官方收盤，上櫃是 MIS 最後行情，不是櫃買官方收盤。")
     elif listed_date and not otc_date:
@@ -1126,6 +1190,10 @@ def load_official_close(day: date, companies: dict[str, dict], on_listed=None, o
     coverage["listed_date"] = listed_date
     coverage["otc_date"] = otc_date
     coverage["otc_source"] = otc_source
+    if otc_source == "mis_fallback":
+        coverage["no_last_trade"] = sum(
+            1 for code, info in companies.items() if info.get("ex") == "otc" and code not in quotes
+        )
     if listed_date and otc_date and listed_date != otc_date:
         coverage["trustworthy"] = False
         coverage["date_mismatch"] = True
@@ -1277,7 +1345,8 @@ def remember_official_close(day_iso: str, market: str, quotes: dict, source: str
     with _CLOSE_LOCK:
         slot = _CLOSE_KEEP.setdefault(day_iso, {})
         previous = slot.get(market) or {}
-        if len(quotes) < len(previous):
+        replacing_mis = market == "otc" and source == "official_close" and slot.get("otc_source") != "official_close"
+        if previous and len(quotes) < len(previous) and not replacing_mis:
             return
         slot[market] = dict(quotes)
         slot[f"{market}_date"] = day_iso
@@ -1294,6 +1363,62 @@ def load_otc_mis_fallback(day_iso: str, companies: dict[str, dict]) -> dict[str,
     if quote_date and quote_date != day_iso:
         return {}
     return {code: dict(quote, source="mis") for code, quote in quotes.items() if companies.get(code, {}).get("ex") == "otc"}
+
+
+def _otc_field_index(fields: list) -> dict[str, int]:
+    found = {}
+    for index, name in enumerate(fields):
+        key = str(name or "").replace("<br>", "").strip()
+        if key and key not in found:
+            found[key] = index
+    return found
+
+
+def load_otc_official(day: date) -> tuple[str, list[dict]]:
+    """Official TPEx closes for one day, parsed by field name."""
+    url = (
+        "https://www.tpex.org.tw/www/zh-tw/afterTrading/otc"
+        f"?date={day.year:04d}%2F{day.month:02d}%2F{day.day:02d}&type=EW&response=json"
+    )
+    payload = fetch_json(url, timeout=40)
+    if not isinstance(payload, dict) or str(payload.get("stat") or "").lower() != "ok":
+        raise RuntimeError("櫃買官方收盤尚未公布")
+    raw_date = str(payload.get("date") or "")
+    quote_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}" if len(raw_date) == 8 and raw_date.isdigit() else ""
+    table = (payload.get("tables") or [{}])[0]
+    table_date = roc_to_iso(str(table.get("date") or ""))
+    if quote_date != day.isoformat() or (table_date and table_date != day.isoformat()):
+        raise RuntimeError(f"櫃買官方收盤日期是 {quote_date or table_date or '未標示'}，不是 {day.isoformat()}")
+    fields = _otc_field_index(table.get("fields") or [])
+    required = ("代號", "收盤", "漲跌", "開盤", "最高", "最低", "成交金額(元)")
+    missing = [name for name in required if name not in fields]
+    if missing:
+        raise RuntimeError("櫃買回應缺少欄位：" + "、".join(missing))
+    rows = []
+    for raw in table.get("data") or []:
+        code = str(raw[fields["代號"]]).strip()
+        close = parse_number(raw[fields["收盤"]])
+        trade_value = parse_number(raw[fields["成交金額(元)"]])
+        if not COMMON_CODE.match(code) or close <= 0 or trade_value <= 0:
+            continue
+        change = parse_number(raw[fields["漲跌"]])
+        high = parse_number(raw[fields["最高"]]) or close
+        low = parse_number(raw[fields["最低"]]) or close
+        open_price = parse_number(raw[fields["開盤"]])
+        rows.append(
+            {
+                "code": code,
+                "close": close,
+                "change": change,
+                "open": open_price if open_price > 0 else None,
+                "high": high,
+                "low": low,
+                "trade_value": trade_value,
+            }
+        )
+    if len(rows) < OTC_MIN_UNIVERSE:
+        raise RuntimeError("櫃買官方收盤檔數不足")
+    return day.isoformat(), rows
 
 
 def load_otc_session(day: date) -> tuple[str, dict[str, float], dict[str, float]]:
