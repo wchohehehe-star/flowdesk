@@ -419,9 +419,11 @@ def _investment_value(facts: dict, tag: str, asof: str, end: str):
 
 
 def _had_earlier_investments(facts: dict, asof: str, end: str) -> bool:
+    """Recent unmatched investment tags need a check. Tags older than about 15 months are treated as no longer held."""
+    cutoff = (date.fromisoformat(end) - timedelta(days=456)).isoformat()
     for tag in INVESTMENT_TAGS:
         rows, _unit = concept_rows(facts, (("us-gaap", tag),), asof)
-        if any(row.get("end") and row["end"] < end and not row.get("start") for row in rows):
+        if any(row.get("end") and cutoff <= row["end"] < end and not row.get("start") for row in rows):
             return True
     return False
 

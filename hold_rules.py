@@ -240,23 +240,31 @@ def _funds(metrics):
     return metrics.get("cash")
 
 
-def _debt_cash(metrics, period):
-    funds = _funds(metrics)
-    debt = metrics.get("debt")
-    ocf = metrics.get("ocf_ttm")
-    if metrics.get("liquid_needs_check"):
-        return _missing("debt_cash", period, "投資部位對不到現金同一天，需要再核對。")
+def _debt_result(funds, debt, ocf, period, cash_only):
+    label = "現金" if cash_only else "流動資金"
+    note = "這裡只計現金。" if cash_only else ""
     if funds is None or debt is None:
         return _missing("debt_cash", period, "沒有流動資金或附息負債。")
     if funds >= debt:
-        return _check("debt_cash", "pass", funds - debt, period, f"流動資金 {funds/1e8:.1f} 億美元，附息負債 {debt/1e8:.1f} 億美元，流動資金足以覆蓋。")
+        return _check("debt_cash", "pass", funds - debt, period, f"{label} {funds/1e8:.1f} 億美元，附息負債 {debt/1e8:.1f} 億美元，{label}足以覆蓋。{note}")
     if ocf is None:
-        return _missing("debt_cash", period, "流動資金少於附息負債，又沒有營業現金流可算淨負債倍數。")
+        return _missing("debt_cash", period, f"{label}少於附息負債，又沒有營業現金流可算淨負債倍數。")
     if ocf <= 0:
-        return _check("debt_cash", "fail", debt - funds, period, f"淨負債 {((debt-funds)/1e8):.1f} 億美元，而且營業現金流不是正的。")
+        return _check("debt_cash", "fail", debt - funds, period, f"淨負債 {((debt-funds)/1e8):.1f} 億美元，而且營業現金流不是正的。{note}")
     ratio = (debt - funds) / ocf
     ok = ratio <= NET_DEBT_OCF_MAX
-    return _check("debt_cash", "pass" if ok else "fail", ratio, period, f"淨負債約為營業現金流的 {ratio:.1f} 倍。")
+    return _check("debt_cash", "pass" if ok else "fail", ratio, period, f"淨負債約為營業現金流的 {ratio:.1f} 倍。{note}")
+
+
+def _debt_cash(metrics, period):
+    debt = metrics.get("debt")
+    ocf = metrics.get("ocf_ttm")
+    if metrics.get("liquid_needs_check"):
+        cash_result = _debt_result(metrics.get("cash"), debt, ocf, period, True)
+        if cash_result["status"] == "pass":
+            return cash_result
+        return _missing("debt_cash", period, "投資部位對不到現金同一天，而且只看現金也還不能通過，需要再核對。")
+    return _debt_result(_funds(metrics), debt, ocf, period, False)
 
 
 def _runway(metrics, period):
@@ -271,7 +279,11 @@ def _runway(metrics, period):
     if ocf is not None and ocf > 0:
         return _check("runway", "pass", None, cash_date, "營業現金流為正，但資本支出很大，所以自由現金流是負的。這不代表公司快沒錢。")
     if metrics.get("liquid_needs_check"):
-        return _missing("runway", cash_date, "投資部位對不到現金同一天，跑道需要再核對。")
+        cash = metrics.get("cash")
+        if cash is not None and fcf and cash / abs(fcf) >= RUNWAY_YEARS_MIN:
+            years = cash / abs(fcf)
+            return _check("runway", "pass", years, cash_date, f"只計現金 {cash/1e8:.1f} 億美元，已足夠約 {years:.1f} 年。投資部位對不到同一天，但現金本身已達門檻。")
+        return _missing("runway", cash_date, "投資部位對不到現金同一天，而且只看現金也不夠，跑道需要再核對。")
     if funds is None:
         return _missing("runway", cash_date, "自由現金流為負，但沒有流動資金餘額。")
     years = funds / abs(fcf) if fcf else None

@@ -148,6 +148,39 @@ class HoldRuleTests(unittest.TestCase):
         missing = liquid_funds(stale, "2026-12-29", 45799000, "2026-09-30")
         self.assertTrue(missing["needs_check"])
         self.assertIsNone(missing["value"])
+        old = {"facts": {"us-gaap": {
+            "ShortTermInvestments": {"units": {"USD": [
+                {"end": "2024-12-31", "val": 100, "filed": "2025-02-01", "form": "10-K"},
+            ]}},
+        }}}
+        gone = liquid_funds(old, "2026-12-29", 800_000_000, "2026-09-30")
+        self.assertFalse(gone["needs_check"])
+        self.assertEqual(gone["value"], 800_000_000)
+
+    def test_unmatched_investments_do_not_block_a_cash_only_pass(self):
+        debt = evaluate(base_metrics(cash=800_000_000, debt=100_000_000, liquid_needs_check=True, liquid_funds=None))
+        debt_check = next(check for check in debt["checks"] if check["id"] == "debt_cash")
+        self.assertEqual(debt_check["status"], "pass")
+        self.assertIn("只計現金", debt_check["detail"])
+        self.assertEqual(debt["bucket"], "pass")
+        runway = evaluate(base_metrics(
+            ocf_ttm=-10_000_000,
+            fcf_ttm=-20_000_000,
+            cash=80_000_000,
+            liquid_needs_check=True,
+            liquid_funds=None,
+        ))
+        runway_check = next(check for check in runway["checks"] if check["id"] == "runway")
+        self.assertEqual(runway_check["status"], "pass")
+        short = evaluate(base_metrics(
+            cash=10_000_000,
+            debt=100_000_000,
+            ocf_ttm=5_000_000,
+            liquid_needs_check=True,
+            liquid_funds=None,
+        ))
+        short_debt = next(check for check in short["checks"] if check["id"] == "debt_cash")
+        self.assertEqual(short_debt["status"], "nodata")
 
     def test_smr_runway_counts_marketable_investments(self):
         result = evaluate(base_metrics(
