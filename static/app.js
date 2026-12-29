@@ -673,7 +673,9 @@ function renderTw() {
   slider.value = String(days);
   $("#tw-day-label").textContent = `近 ${days} 日`;
   const baseDate = (data.history_dates || [])[days - 1] || data.base_date;
-  $("#headline").textContent = data.has_baseline || days > 1
+  $("#headline").textContent = data.rankings_valid === false
+    ? `${session}。即時行情覆蓋不足，族群排名先不顯示。`
+    : data.has_baseline || days > 1
     ? `${session}，與 ${baseDate || "較早交易日"} 比較各${useThemes ? "主題" : "族群"}分到的成交金額比重。`
     : `${session}。前一交易日資料暫缺，先用加權漲跌排序。`;
   const span = days === 1 ? "上一交易日" : `${days} 個交易日前`;
@@ -696,14 +698,29 @@ function renderTw() {
   renderFutures($("#tw-temp"), data.futures);
   renderPosition($("#tw-position"), data.position);
   renderSession($("#tw-session"), data.session_view);
+  const coverage = data.coverage || {};
+  const rankingsValid = data.rankings_valid !== false;
+  const coverageBox = $("#tw-coverage");
+  if (!rankingsValid) {
+    coverageBox.hidden = false;
+    coverageBox.textContent =
+      `即時行情覆蓋不足，族群排名目前不可信。讀到 ${coverage.received ?? "?"} / ${coverage.requested ?? "?"} 檔` +
+      `（上市 ${coverage.listed_received ?? "?"} / ${coverage.listed_requested ?? "?"}，` +
+      `上櫃 ${coverage.otc_received ?? "?"} / ${coverage.otc_requested ?? "?"}）。` +
+      "下面的成交金額、漲跌家數和族群長條不要當成全市場結果。";
+  } else {
+    coverageBox.hidden = true;
+    coverageBox.textContent = "";
+  }
   $("#tw-stats").replaceChildren(
     stat("行情", session),
-    stat("全市場成交（估）", money(data.total_value)),
-    stat("上漲 / 下跌家數", `${data.up} / ${data.down}`),
+    stat("全市場成交（估）", rankingsValid ? money(data.total_value) : "覆蓋不足"),
+    stat("上漲 / 下跌家數", rankingsValid ? `${data.up} / ${data.down}` : "覆蓋不足"),
+    stat("行情覆蓋", coverage.requested ? `${coverage.received} / ${coverage.requested} 檔` : "—"),
     stat("法人資料", data.has_institutions ? "已併入" : data.live ? "收盤後公布" : "尚未公布")
   );
 
-  const sectors = useThemes ? themes : data.sectors;
+  const sectors = rankingsValid ? (useThemes ? themes : data.sectors) : [];
   const key = state.selected.tw;
   const pick = (sector) => {
     state.selected.tw = sector.name;
@@ -754,7 +771,12 @@ function renderTw() {
 function renderTwDetail(sector, data) {
   const box = $("#tw-detail");
   box.replaceChildren();
-  if (!sector) return;
+  if (!sector) {
+    box.append(el("p", "muted", data && data.rankings_valid === false
+      ? "即時行情覆蓋不足，所以這裡先不顯示族群明細。"
+      : "目前沒有可顯示的族群明細。"));
+    return;
+  }
   const head = el("div", "detail-head");
   const days = twDays(data);
   const delta = twDelta(sector, data);

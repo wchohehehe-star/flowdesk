@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -11,13 +13,25 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from statistics import pstdev
 
-from common import NETWORK_ERRORS, TW_TZ, fetch_json, parse_number
+from common import NETWORK_ERRORS, TW_TZ, USER_AGENT, fetch_json, parse_number
 
 SESSION_CACHE = Path(__file__).resolve().parent / ".cache" / "tw_sessions"
 
 COMMON_CODE = re.compile(r"^[1-9]\d{3}$")
 MIS_URL = "https://mis.twse.com.tw/stock/api/getStockInfo.jsp?json=1&delay=0&ex_ch="
-MIS_BATCH = 150
+MIS_REFERER = "https://mis.twse.com.tw/stock/index.jsp"
+# Community measurements put the public MIS page near 3 requests / 5 seconds and
+# about 120 symbols per call. Stay inside those limits: smaller batches, one
+# request at a time, and a gap between calls. Do not rotate identities.
+MIS_BATCH = 50
+MIS_TIMEOUT = 18
+MIS_GAP = 1.7
+MIS_RETRIES = 3
+MIS_WORKERS = 1
+COVERAGE_MIN_RATIO = 0.80
+COVERAGE_MIN_LISTED = 0.75
+_MIS_LOCK = threading.Lock()
+_MIS_LAST = 0.0
 
 INDUSTRY_NAMES = {
     "01": "水泥", "02": "食品", "03": "塑膠", "04": "紡織纖維", "05": "電機機械",
@@ -327,51 +341,232 @@ def _mis_price(item: dict) -> float:
     return parse_number(item.get("y"))
 
 
-def load_live_quotes(companies: dict[str, dict]) -> tuple[dict[str, dict], str, str, list[str]]:
+def _pace_mis(sleeper=time.sleep) -> None:
+    """Keep MIS calls under the public page's observed request rate."""
+    global _MIS_LAST
+    with _MIS_LOCK:
+        wait = MIS_GAP - (time.time() - _MIS_LAST)
+        if wait > 0:
+            sleeper(wait)
+        _MIS_LAST = time.time()
+
+
+def fetch_mis_payload(channels: list[str] | str, timeout: float = MIS_TIMEOUT, sleeper=time.sleep) -> dict:
+    """Fetch one MIS snapshot. Empty bodies and non-OK codes count as failures."""
+    if isinstance(channels, str):
+        query = channels
+        size = 1
+    else:
+        query = "|".join(channels)
+        size = len(channels)
+    _pace_mis(sleeper)
+    request = urllib.request.Request(
+        MIS_URL + query,
+        headers={"User-Agent": USER_AGENT, "Referer": MIS_REFERER},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read()
+        status = getattr(response, "status", 200)
+    text = raw.decode("utf-8", "replace").strip()
+    if not text:
+        raise RuntimeError(f"empty body status={status} bytes={len(raw)} size={size}")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid json status={status} bytes={len(raw)} size={size}") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"unexpected payload status={status} size={size}")
+    rtcode = str(payload.get("rtcode") or "")
+    if rtcode and rtcode != "0000":
+        raise RuntimeError(f"rtcode={rtcode} message={payload.get('rtmessage') or ''} size={size}")
+    if not payload.get("msgArray"):
+        raise RuntimeError(f"empty msgArray status={status} bytes={len(raw)} size={size}")
+    return payload
+
+
+def _quote_from_mis(item: dict, companies: dict[str, dict] | None = None) -> tuple[str, dict] | None:
+    code = str(item.get("c", "")).strip()
+    if companies is not None and code not in companies:
+        return None
+    prev = parse_number(item.get("y"))
+    price = _mis_price(item)
+    if not code or price <= 0 or prev <= 0:
+        return None
+    high = parse_number(item.get("h")) or price
+    low = parse_number(item.get("l")) or price
+    open_price = parse_number(item.get("o"))
+    quote = {
+        "price": price,
+        "prev": prev,
+        "open": open_price if open_price > 0 else None,
+        "high": max(high, price),
+        "low": min(low, price) if low > 0 else price,
+        "value": parse_number(item.get("v")) * 1000 * price,
+        "name": str(item.get("n") or "").strip(),
+        "ex": str(item.get("ex") or "").strip(),
+    }
+    return code, quote
+
+
+def coverage_report(companies: dict[str, dict], quotes: dict[str, dict], failed_batches: int, batch_count: int) -> dict:
+    listed_req = sum(1 for info in companies.values() if info.get("ex") == "tse")
+    otc_req = sum(1 for info in companies.values() if info.get("ex") == "otc")
+    listed_got = sum(1 for code in quotes if companies.get(code, {}).get("ex") == "tse")
+    otc_got = sum(1 for code in quotes if companies.get(code, {}).get("ex") == "otc")
+    requested = len(companies)
+    received = len(quotes)
+    ratio = (received / requested) if requested else 0.0
+    listed_ratio = (listed_got / listed_req) if listed_req else 1.0
+    otc_ratio = (otc_got / otc_req) if otc_req else 1.0
+    trustworthy = requested > 0 and ratio >= COVERAGE_MIN_RATIO and listed_ratio >= COVERAGE_MIN_LISTED
+    return {
+        "requested": requested,
+        "received": received,
+        "listed_requested": listed_req,
+        "listed_received": listed_got,
+        "otc_requested": otc_req,
+        "otc_received": otc_got,
+        "ratio": round(ratio, 4),
+        "listed_ratio": round(listed_ratio, 4),
+        "otc_ratio": round(otc_ratio, 4),
+        "failed_batches": failed_batches,
+        "batch_count": batch_count,
+        "trustworthy": bool(trustworthy),
+        "min_ratio": COVERAGE_MIN_RATIO,
+    }
+
+
+def load_live_quotes(
+    companies: dict[str, dict],
+    fetch_batch=None,
+    sleeper=time.sleep,
+) -> tuple[dict[str, dict], str, str, list[str], dict]:
     """TWSE MIS snapshot (about 20 seconds delayed) for every company given."""
     channels = [f"{info['ex']}_{code}.tw" for code, info in companies.items()]
     batches = [channels[start : start + MIS_BATCH] for start in range(0, len(channels), MIS_BATCH)]
-
-    def _one(batch: list[str]):
-        try:
-            return fetch_json(MIS_URL + "|".join(batch), timeout=8)
-        except NETWORK_ERRORS:
-            return None
+    injected_fetch = fetch_batch is not None
+    fetch_batch = fetch_batch or (lambda batch: fetch_mis_payload(batch, sleeper=sleeper))
 
     quotes: dict[str, dict] = {}
     stamp = ("", "")
-    failed = 0
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        payloads = list(pool.map(_one, batches))
-    for payload in payloads:
-        if not payload:
-            failed += 1
-            continue
+    pending = list(enumerate(batches, start=1))
+    failed_batches = 0
+    retried = 0
+    ingest_lock = threading.Lock()
+
+    def _ingest(payload: dict) -> int:
+        nonlocal stamp
+        added = 0
         for item in payload.get("msgArray") or []:
-            code = str(item.get("c", "")).strip()
-            prev = parse_number(item.get("y"))
-            price = _mis_price(item)
-            if code not in companies or price <= 0 or prev <= 0:
+            parsed = _quote_from_mis(item, companies)
+            if not parsed:
                 continue
-            high = parse_number(item.get("h")) or price
-            low = parse_number(item.get("l")) or price
-            open_price = parse_number(item.get("o"))
-            quotes[code] = {
-                "price": price,
-                "prev": prev,
-                "open": open_price if open_price > 0 else None,
-                "high": max(high, price),
-                "low": min(low, price),
-                "value": parse_number(item.get("v")) * 1000 * price,
-            }
+            code, quote = parsed
+            quotes[code] = quote
             stamp = max(stamp, (str(item.get("d") or ""), str(item.get("t") or "")))
+            added += 1
+        return added
+
+    def _fetch_one(index_batch):
+        index, batch = index_batch
+        payload = fetch_batch(batch)
+        if not payload or not payload.get("msgArray"):
+            raise RuntimeError("empty payload")
+        return index, batch, payload
+
+    # Tests inject fetch_batch; keep those runs single-threaded and deterministic.
+    workers = 1 if injected_fetch else MIS_WORKERS
+    for attempt in range(1, MIS_RETRIES + 1):
+        next_pending = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_fetch_one, item): item for item in pending}
+            for future, item in futures.items():
+                index, batch = item
+                try:
+                    _index, _batch, payload = future.result()
+                    with ingest_lock:
+                        _ingest(payload)
+                except NETWORK_ERRORS as exc:
+                    if attempt > 1:
+                        retried += 1
+                    print(
+                        f"[mis] batch {index}/{len(batches)} attempt {attempt}/{MIS_RETRIES} "
+                        f"failed size={len(batch)} first={batch[0]} last={batch[-1]} reason={exc}"
+                    )
+                    next_pending.append((index, batch))
+        pending = next_pending
+        if not pending:
+            break
+        if attempt < MIS_RETRIES:
+            retried += len(pending)
+            print(f"[mis] retrying {len(pending)} failed batches after attempt {attempt}")
+            sleeper(2)
+    missing = [f"{info['ex']}_{code}.tw" for code, info in companies.items() if code not in quotes]
+    if missing:
+        print(f"[mis] retrying {len(missing)} missing symbols")
+        sleeper(2)
+        for start in range(0, len(missing), MIS_BATCH):
+            batch = missing[start : start + MIS_BATCH]
+            try:
+                payload = fetch_batch(batch)
+                if payload and payload.get("msgArray"):
+                    with ingest_lock:
+                        _ingest(payload)
+                    retried += 1
+            except NETWORK_ERRORS as exc:
+                print(f"[mis] missing-symbol batch failed size={len(batch)} first={batch[0]} reason={exc}")
+    failed_batches = sum(
+        1
+        for batch in batches
+        if not any(channel.split("_", 1)[1].split(".", 1)[0] in quotes for channel in batch)
+    )
+    coverage = coverage_report(companies, quotes, failed_batches, len(batches))
+    print(
+        "[mis] coverage "
+        f"{coverage['received']}/{coverage['requested']} "
+        f"listed {coverage['listed_received']}/{coverage['listed_requested']} "
+        f"otc {coverage['otc_received']}/{coverage['otc_requested']} "
+        f"failed_batches={failed_batches}/{len(batches)} "
+        f"trustworthy={coverage['trustworthy']}"
+    )
     if not quotes:
         raise RuntimeError("證交所即時行情讀不到")
-    notes = [f"有 {failed} 批即時行情沒讀到，名單可能少一些股票"] if failed else []
-    return quotes, compact_to_iso(stamp[0]), stamp[1], notes
+    notes = []
+    if failed_batches:
+        notes.append(f"有 {failed_batches} 批即時行情沒讀到，名單可能少一些股票")
+    if not coverage["trustworthy"]:
+        notes.append(
+            "即時行情覆蓋不足："
+            f"讀到 {coverage['received']} / {coverage['requested']} 檔"
+            f"（上市 {coverage['listed_received']} / {coverage['listed_requested']}，"
+            f"上櫃 {coverage['otc_received']} / {coverage['otc_requested']}）。"
+            "全市場成交、漲跌家數和族群排名目前不可信。"
+        )
+    coverage["retried"] = retried
+    return quotes, compact_to_iso(stamp[0]), stamp[1], notes, coverage
 
 
-def load_close_quotes() -> tuple[dict[str, dict], str, str, list[str]]:
+def close_coverage(quotes: dict[str, dict]) -> dict:
+    received = len(quotes)
+    return {
+        "requested": received,
+        "received": received,
+        "listed_requested": received,
+        "listed_received": received,
+        "otc_requested": 0,
+        "otc_received": 0,
+        "ratio": 1.0 if received else 0.0,
+        "listed_ratio": 1.0 if received else 0.0,
+        "otc_ratio": 1.0,
+        "failed_batches": 0,
+        "batch_count": 0,
+        "trustworthy": bool(received),
+        "min_ratio": COVERAGE_MIN_RATIO,
+        "source": "close",
+    }
+
+
+def load_close_quotes() -> tuple[dict[str, dict], str, str, list[str], dict]:
     """Last completed session, used when the live MIS snapshot is unreachable."""
     quotes: dict[str, dict] = {}
     notes = ["即時行情讀不到，改顯示前一交易日收盤"]
@@ -421,7 +616,7 @@ def load_close_quotes() -> tuple[dict[str, dict], str, str, list[str]]:
         notes.append(f"上櫃收盤讀不到：{exc}")
     if not quotes or not quote_date:
         raise RuntimeError("證交所即時行情讀不到，前一交易日收盤也讀不到")
-    return quotes, quote_date, "收盤", notes
+    return quotes, quote_date, "收盤", notes, close_coverage(quotes)
 
 
 def load_baseline(before_iso: str) -> tuple[dict[str, float], str | None, list[str]]:
@@ -709,7 +904,7 @@ def _futures_pick(rows: list[dict], contract: str) -> dict | None:
 
 
 def load_index_quote() -> dict:
-    payload = fetch_json(MIS_URL + "tse_t00.tw", timeout=8)
+    payload = fetch_mis_payload("tse_t00.tw", timeout=MIS_TIMEOUT)
     item = (payload.get("msgArray") or [{}])[0]
     prev = parse_number(item.get("y"))
     price = _mis_price(item)

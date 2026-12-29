@@ -99,6 +99,17 @@ button:disabled { opacity: 0.6; cursor: wait; }
   line-height: 1.5;
 }
 
+.coverage-banner {
+  margin: 12px 0 0;
+  background: #fff1ef;
+  border: 1px solid #f0c9c5;
+  color: #7a1f1f;
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
 .stats, .metrics {
   display: grid;
   grid-template-columns: repeat(4, 1fr);

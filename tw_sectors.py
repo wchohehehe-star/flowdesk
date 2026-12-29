@@ -400,10 +400,15 @@ def build_tw_sectors() -> dict:
     companies, notes = CACHE.get("tw:companies", 6 * 3600, load_companies)
     notes = list(notes)
     try:
-        quotes, quote_date, quote_time, quote_notes = load_live_quotes(companies)
+        quotes, quote_date, quote_time, quote_notes, coverage = CACHE.get(
+            "tw:live-quotes",
+            LIVE_TTL,
+            lambda: load_live_quotes(companies),
+        )
     except RuntimeError:
-        quotes, quote_date, quote_time, quote_notes = load_close_quotes()
+        quotes, quote_date, quote_time, quote_notes, coverage = load_close_quotes()
     notes += quote_notes
+    rankings_valid = bool(coverage.get("trustworthy"))
     baseline, base_date, base_notes = CACHE.get(f"tw:baseline:{quote_date}", 3600, lambda: load_baseline(quote_date))
     notes += base_notes
     progress, live = session_state(quote_date, quote_time)
@@ -513,6 +518,8 @@ def build_tw_sectors() -> dict:
         "total_value": total_value,
         "up": up_count,
         "down": down_count,
+        "coverage": coverage,
+        "rankings_valid": rankings_valid,
         "temperature": market_temperature(up_count, down_count, avg_pressure, inflow_n, outflow_n),
         "futures": _futures_or_note(notes),
         "session_view": build_session_view(quotes, notes),
