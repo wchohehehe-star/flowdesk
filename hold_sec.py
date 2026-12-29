@@ -173,6 +173,18 @@ def _asof_rows(rows: list[dict], asof: str) -> list[dict]:
     return list(chosen.values())
 
 
+CONTRACT_REVENUE_CONCEPTS = {
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
+    "RevenueFromContractsWithCustomers",
+}
+TOTAL_REVENUE_CONCEPTS = {"Revenues", "SalesRevenueNet", "Revenue"}
+# A contract-revenue tag can be only fees or other ASC 606 amounts. If a total
+# revenue tag covers the same latest period and is at least twice as large, the
+# contract tag is a subset and the total is the company revenue.
+SUBSET_REVENUE_RATIO = 2.0
+
+
 def concept_rows(facts: dict, concepts: tuple, asof: str) -> tuple[list[dict], str]:
     best_rows, best_unit, best_end = [], "", ""
     for taxonomy, concept in concepts:
@@ -192,6 +204,39 @@ def concept_rows(facts: dict, concepts: tuple, asof: str) -> tuple[list[dict], s
         if latest > best_end:
             best_rows, best_unit, best_end = kept, unit, latest
     return best_rows, best_unit
+
+
+def select_revenue_rows(facts: dict, asof: str) -> tuple[list[dict], str]:
+    """Pick trailing revenue. Prefer a current total when the first tag is only a subset."""
+    candidates = []
+    for taxonomy, concept in REVENUE_CONCEPTS:
+        rows, unit = concept_rows(facts, ((taxonomy, concept),), asof)
+        if not rows:
+            continue
+        latest = max(str(row.get("end") or "") for row in rows)
+        candidates.append((concept, rows, unit, latest))
+    if not candidates:
+        return [], ""
+    newest = max(item[3] for item in candidates)
+    current = [item for item in candidates if item[3] == newest]
+    concept, rows, unit, _latest = current[0]
+    chosen_ttm = ttm_from_rows(rows)
+    if concept in CONTRACT_REVENUE_CONCEPTS and chosen_ttm and chosen_ttm.get("value"):
+        best = None
+        for total_concept, total_rows, total_unit, _end in current:
+            if total_concept not in TOTAL_REVENUE_CONCEPTS:
+                continue
+            total_ttm = ttm_from_rows(total_rows)
+            if not total_ttm or not total_ttm.get("value"):
+                continue
+            if revenue_series_inconsistent(total_rows):
+                continue
+            if total_ttm["value"] >= chosen_ttm["value"] * SUBSET_REVENUE_RATIO:
+                if best is None or total_ttm["value"] > best[0]:
+                    best = (total_ttm["value"], total_rows, total_unit)
+        if best:
+            return best[1], best[2]
+    return rows, unit
 
 
 def _days(start: str, end: str) -> int:
@@ -516,7 +561,7 @@ def build_metrics(ticker: str, cik: int, name: str, asof: str, prices: dict | No
         "sources": sources,
         "currency": "USD",
     }
-    revenue_rows, rev_unit = concept_rows(facts, REVENUE_CONCEPTS, asof)
+    revenue_rows, rev_unit = select_revenue_rows(facts, asof)
     income_rows, inc_unit = concept_rows(facts, INCOME_CONCEPTS, asof)
     ocf_rows, ocf_unit = concept_rows(facts, OCF_CONCEPTS, asof)
     capex_rows, capex_unit = concept_rows(facts, CAPEX_CONCEPTS, asof)

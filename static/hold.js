@@ -106,25 +106,37 @@
     }
   }
 
+  function holdStatusText() {
+    const data = state.data;
+    if (!data) return "";
+    return data.generated_at ? `更新時間 ${data.generated_at}` : (data.error || "");
+  }
+
+  function paintHoldChrome(status) {
+    if (!holdSelected()) return;
+    $("#headline").textContent = "中長期選股";
+    if (status != null) $("#status").textContent = status;
+  }
+
   async function load(force) {
-    if (state.loading) return;
     if (state.data && !force) {
       render();
+      paintHoldChrome(holdStatusText());
       return;
     }
+    paintHoldChrome(state.loading || force || !state.data ? "中長期選股讀取中。" : holdStatusText());
+    if (state.loading) return;
     state.loading = true;
-    if (holdSelected()) $("#status").textContent = "中長期選股讀取中。";
+    paintHoldChrome("中長期選股讀取中。");
     try {
       const response = await fetch("/api/hold", { cache: "no-store" });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || "讀取失敗");
       state.data = payload;
       render();
-      if (!holdSelected()) return;
-      $("#headline").textContent = "中長期選股";
-      $("#status").textContent = payload.generated_at ? `更新時間 ${payload.generated_at}` : (payload.error || "");
+      paintHoldChrome(holdStatusText());
     } catch (error) {
-      if (holdSelected()) $("#status").textContent = `讀取失敗：${error.message}`;
+      paintHoldChrome(`讀取失敗：${error.message}`);
     } finally {
       state.loading = false;
     }

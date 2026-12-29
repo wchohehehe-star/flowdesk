@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from hold_rules import evaluate
-from hold_sec import _asof_rows, concept_rows, liquid_funds, revenue_series_inconsistent, split_factor_after, ttm_from_rows
+from hold_sec import _asof_rows, concept_rows, liquid_funds, revenue_series_inconsistent, select_revenue_rows, split_factor_after, ttm_from_rows
 
 
 def base_metrics(**overrides):
@@ -256,3 +256,69 @@ class HoldRuleTests(unittest.TestCase):
         )
         self.assertEqual(unit, "USD")
         self.assertEqual(rows[0]["end"], "2026-09-30")
+
+    def test_contract_revenue_subset_uses_same_period_total(self):
+        facts = {
+            "facts": {
+                "us-gaap": {
+                    "RevenueFromContractWithCustomerExcludingAssessedTax": {
+                        "units": {"USD": [
+                            {"start": "2025-07-01", "end": "2026-06-30", "val": 9_295_000, "filed": "2026-07-30", "form": "10-Q"},
+                            {"start": "2024-07-01", "end": "2025-06-30", "val": 9_696_000, "filed": "2025-07-31", "form": "10-Q"},
+                        ]}
+                    },
+                    "Revenues": {
+                        "units": {"USD": [
+                            {"start": "2025-07-01", "end": "2026-06-30", "val": 1_926_734_000, "filed": "2026-07-30", "form": "10-Q"},
+                            {"start": "2024-07-01", "end": "2025-06-30", "val": 1_800_000_000, "filed": "2025-07-31", "form": "10-Q"},
+                        ]}
+                    },
+                }
+            }
+        }
+        rows, unit = select_revenue_rows(facts, "2026-12-29")
+        ttm = ttm_from_rows(rows)
+        self.assertEqual(unit, "USD")
+        self.assertEqual(ttm["value"], 1_926_734_000)
+
+    def test_small_revenue_tag_gap_keeps_contract_total(self):
+        facts = {
+            "facts": {
+                "us-gaap": {
+                    "RevenueFromContractWithCustomerExcludingAssessedTax": {
+                        "units": {"USD": [
+                            {"start": "2025-01-01", "end": "2025-12-31", "val": 100, "filed": "2026-02-01", "form": "10-K"},
+                        ]}
+                    },
+                    "Revenues": {
+                        "units": {"USD": [
+                            {"start": "2025-01-01", "end": "2025-12-31", "val": 103, "filed": "2026-02-01", "form": "10-K"},
+                        ]}
+                    },
+                }
+            }
+        }
+        rows, _unit = select_revenue_rows(facts, "2026-12-29")
+        self.assertEqual(ttm_from_rows(rows)["value"], 100)
+
+    def test_inconsistent_total_revenue_does_not_replace_contract_tag(self):
+        facts = {
+            "facts": {
+                "us-gaap": {
+                    "RevenueFromContractWithCustomerExcludingAssessedTax": {
+                        "units": {"USD": [
+                            {"start": "2025-01-01", "end": "2025-12-31", "val": 100, "filed": "2026-02-01", "form": "10-K"},
+                        ]}
+                    },
+                    "Revenues": {
+                        "units": {"USD": [
+                            {"start": "2024-01-01", "end": "2024-09-30", "val": 900, "filed": "2024-11-01", "form": "10-Q"},
+                            {"start": "2024-01-01", "end": "2024-12-31", "val": 700, "filed": "2025-02-01", "form": "10-K"},
+                            {"start": "2025-01-01", "end": "2025-12-31", "val": 800, "filed": "2026-02-01", "form": "10-K"},
+                        ]}
+                    },
+                }
+            }
+        }
+        rows, _unit = select_revenue_rows(facts, "2026-12-29")
+        self.assertEqual(ttm_from_rows(rows)["value"], 100)
