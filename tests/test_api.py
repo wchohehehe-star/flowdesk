@@ -82,6 +82,14 @@ class DataApiAuthTests(unittest.TestCase):
         self.assertEqual(status, 405)
         self.assertEqual(payload["error"], "GET only")
 
+    def test_manifest_is_public_json(self):
+        request = urllib.request.Request(self.base + "/manifest.webmanifest")
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("manifest", response.headers.get("Content-Type", ""))
+            payload = json.loads(response.read().decode("utf-8"))
+        self.assertEqual(payload["short_name"], "flowdesk")
+
     def test_login_page_still_required_for_ui(self):
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):

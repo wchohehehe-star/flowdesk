@@ -1425,6 +1425,9 @@ function show(view) {
       : `更新時間 ${state.data[view].generated_at}`;
   } else {
     $("#headline").textContent = "讀取中。";
+    $("#status").textContent = view === "screen"
+      ? "台股法人名單讀取中。這頁要等收盤行情、法人和融資資料，完成後才會換上。"
+      : "第一次讀取全市場資料，大約要 15 到 40 秒。";
   }
   renderLive();
   if (!state.data[view] || state.stale[view]) load(view);

@@ -151,7 +151,8 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def check_auth(self, path: str) -> bool:
-        if not PASSWORD or self.authorized() or path in {"/login", "/style.css", "/healthz"}:
+        public_static = {"/login", "/style.css", "/healthz", "/manifest.webmanifest", "/icon.svg", "/app.js"}
+        if not PASSWORD or self.authorized() or path in public_static:
             return True
         if path.startswith("/api/"):
             self.send_json(401, {"error": "請先登入"})
