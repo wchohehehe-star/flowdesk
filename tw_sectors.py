@@ -18,7 +18,9 @@ from tw_data import (
     load_inst_streaks,
     load_institutions,
     institution_status,
+    kept_institutions,
     retry_missing_institutions,
+    set_institution_hook,
     latest_night_tx,
     load_futures,
     load_history,
@@ -32,6 +34,8 @@ from tw_data import (
     load_twii_closes,
     missing_large_names,
     coverage_report,
+    merge_same_day_close_quotes,
+    kept_close_quotes,
 )
 
 SECTOR_LAST = Path(__file__).resolve().parent / ".cache" / "tw_sectors_last.json"
@@ -49,6 +53,9 @@ _BOARD = {
 }
 
 LIVE_TTL = 45
+_LAST_BUILD: dict = {}
+_POSITION_KEEP: dict = {"date": "", "position": None, "as_of": ""}
+KEPT_BOARD_NOTE_PREFIX = "這次更新讀到的檔數比較少"
 SESSION_OPEN_MINUTE = 9 * 60
 SESSION_MINUTES = 270
 SHIFT_THRESHOLD = 0.2
@@ -199,6 +206,73 @@ def _live_index() -> dict | None:
         return None
 
 
+def unique_notes(notes: list[str] | None) -> list[str]:
+    seen = set()
+    found = []
+    for note in notes or []:
+        text = str(note)
+        if text in seen:
+            continue
+        seen.add(text)
+        found.append(note)
+    return found
+
+
+def _institution_note(note: str) -> bool:
+    text = str(note)
+    return (
+        "法人資料" in text
+        or "上市法人" in text
+        or "上櫃法人" in text
+        or text.startswith("法人資料不完整")
+    )
+
+
+def _tag_quote_sources(quotes: dict[str, dict], coverage: dict, companies: dict[str, dict]) -> dict[str, dict]:
+    tagged = {}
+    otc_source = (coverage or {}).get("otc_source")
+    listed_official = bool((coverage or {}).get("listed_date")) or str((coverage or {}).get("source") or "").startswith("official")
+    for code, quote in (quotes or {}).items():
+        item = dict(quote)
+        if item.get("source"):
+            tagged[code] = item
+            continue
+        if companies.get(code, {}).get("ex") == "otc":
+            item["source"] = "official_close" if otc_source == "official_close" else "mis"
+        else:
+            item["source"] = "official_close" if listed_official else "mis"
+        tagged[code] = item
+    return tagged
+
+
+def _keep_position(position: dict, as_of: str) -> dict:
+    kept = dict(position)
+    stamp = kept.get("as_of") or as_of
+    kept["as_of"] = stamp
+    kept["kept"] = True
+    label = f"持股水位沿用 {stamp} 的結果，這次指數沒讀到。"
+    detail = kept.get("detail") or ""
+    if label not in detail:
+        kept["detail"] = f"{detail} {label}".strip()
+    return kept
+
+
+def _remember_position(quote_date: str, position: dict | None, as_of: str) -> None:
+    if not quote_date or not position:
+        return
+    stored = dict(position)
+    stored["as_of"] = stored.get("as_of") or as_of
+    _POSITION_KEEP["date"] = quote_date
+    _POSITION_KEEP["position"] = stored
+    _POSITION_KEEP["as_of"] = stored["as_of"]
+
+
+def _kept_position(quote_date: str) -> dict | None:
+    if _POSITION_KEEP.get("date") == quote_date and _POSITION_KEEP.get("position"):
+        return dict(_POSITION_KEEP["position"])
+    return None
+
+
 def _position_or_note(notes: list[str], live_index: dict | None) -> dict | None:
     try:
         tw_rows = CACHE.get("tw:twii-closes", 6 * 3600, load_twii_closes)
@@ -212,7 +286,10 @@ def _position_or_note(notes: list[str], live_index: dict | None) -> dict | None:
     except NETWORK_ERRORS as exc:
         notes.append(f"櫃買指數日線暫時讀不到，持股水位先只看加權指數（{exc}）")
         otc_rows = None
-    return market_position(tw_rows, otc_rows)
+    position = market_position(tw_rows, otc_rows)
+    if position:
+        position["as_of"] = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    return position
 
 
 def pick_reasons(stock: dict) -> list[str]:
@@ -347,6 +424,47 @@ def summarize_group(
     for stock in sector["stocks"] + sector["picks"]:
         stock.pop("prev_value", None)
     return sector
+
+
+def _stocks_from_quotes(
+    quotes: dict[str, dict],
+    companies: dict[str, dict],
+    baseline: dict,
+    institutions: dict[str, dict],
+    streaks: dict,
+    inst_status: dict,
+    progress: float,
+    live: bool,
+) -> tuple[dict[str, dict], dict[str, list[dict]]]:
+    stocks_by_code: dict[str, dict] = {}
+    groups: dict[str, list[dict]] = {}
+    for code, quote in quotes.items():
+        info = companies.get(code)
+        if not info or info["industry"] in EXCLUDED_INDUSTRIES or quote["value"] <= 0:
+            continue
+        prev_value = baseline.get(code)
+        flow = institutions.get(code)
+        st = streaks.get(code) or {}
+        stock = {
+            "code": code,
+            "name": info["name"],
+            "market": info["market"],
+            "price": round(quote["price"], 2),
+            "change_pct": round((quote["price"] / quote["prev"] - 1) * 100, 2),
+            "value": round(quote["value"]),
+            "prev_value": prev_value,
+            "pressure": round(close_location(quote["high"], quote["low"], quote["price"]) * 100),
+            "rvol": round(quote["value"] / (prev_value * progress), 2) if prev_value else None,
+            "inst_value": round(flow["inst_shares"] * quote["price"]) if flow else None,
+            "inst_missing": (not live) and (
+                (info.get("ex") == "tse" and not inst_status.get("listed_ok"))
+                or (info.get("ex") == "otc" and not inst_status.get("otc_ok"))
+            ),
+            "inst_streak": st.get("inst_streak", 0),
+        }
+        stocks_by_code[code] = stock
+        groups.setdefault(info["industry"], []).append(stock)
+    return stocks_by_code, groups
 
 
 def build_groups(groups: dict[str, list[dict]], total_value: float, comparable_today: float, comparable_prev: float, has_baseline: bool, progress: float, windows: list[dict] | None = None) -> list[dict]:
@@ -548,6 +666,30 @@ def build_tw_sectors() -> dict:
             quotes, quote_date, quote_time, quote_notes, coverage = load_close_quotes(companies)
             notes.append("即時與今日官方收盤都讀不到，目前顯示前一交易日收盤。")
     notes += quote_notes
+    progress, live = session_state(quote_date, quote_time)
+    today_iso = datetime.now(TW_TZ).date().isoformat()
+    if (not live) and quote_time == "收盤" and quote_date and quote_date == today_iso:
+        quotes = _tag_quote_sources(quotes, coverage, companies)
+        source_bits = {
+            key: coverage.get(key)
+            for key in ("source", "listed_date", "otc_date", "otc_source", "date_mismatch", "retried")
+        }
+        quotes, filled = merge_same_day_close_quotes(quote_date, quotes)
+        coverage = coverage_report(
+            companies,
+            quotes,
+            coverage.get("failed_batches") or 0,
+            coverage.get("batch_count") or 0,
+        )
+        for key, value in source_bits.items():
+            if value not in (None, ""):
+                coverage[key] = value
+        if source_bits.get("date_mismatch"):
+            coverage["trustworthy"] = False
+            coverage["date_mismatch"] = True
+        coverage["filled_from_earlier"] = filled
+        if filled:
+            notes.append(f"有 {filled} 檔沿用同日稍早的收盤行情。")
     with _BOARD_LOCK:
         current_ready = _BOARD.get("payload")
         keep_ready = bool(current_ready and current_ready.get("status") == "ready" and current_ready.get("quote_date"))
@@ -635,34 +777,9 @@ def build_tw_sectors() -> dict:
     if institutions:
         streak_ref = quote_date
 
-    stocks_by_code: dict[str, dict] = {}
-    groups: dict[str, list[dict]] = {}
-    for code, quote in quotes.items():
-        info = companies.get(code)
-        if not info or info["industry"] in EXCLUDED_INDUSTRIES or quote["value"] <= 0:
-            continue
-        prev_value = baseline.get(code)
-        flow = institutions.get(code)
-        st = streaks.get(code) or {}
-        stock = {
-            "code": code,
-            "name": info["name"],
-            "market": info["market"],
-            "price": round(quote["price"], 2),
-            "change_pct": round((quote["price"] / quote["prev"] - 1) * 100, 2),
-            "value": round(quote["value"]),
-            "prev_value": prev_value,
-            "pressure": round(close_location(quote["high"], quote["low"], quote["price"]) * 100),
-            "rvol": round(quote["value"] / (prev_value * progress), 2) if prev_value else None,
-            "inst_value": round(flow["inst_shares"] * quote["price"]) if flow else None,
-            "inst_missing": (not live) and (
-                (info.get("ex") == "tse" and not inst_status.get("listed_ok"))
-                or (info.get("ex") == "otc" and not inst_status.get("otc_ok"))
-            ),
-            "inst_streak": st.get("inst_streak", 0),
-        }
-        stocks_by_code[code] = stock
-        groups.setdefault(info["industry"], []).append(stock)
+    stocks_by_code, groups = _stocks_from_quotes(
+        quotes, companies, baseline, institutions, streaks, inst_status, progress, live
+    )
 
     total_value = sum(stock["value"] for stock in stocks_by_code.values())
     comparable_today = sum(s["value"] for s in stocks_by_code.values() if s["prev_value"])
@@ -760,9 +877,49 @@ def build_tw_sectors() -> dict:
         elif not (current and current.get("sectors") and _coverage_received(current) > (coverage.get("received") or 0)):
             _BOARD["payload"] = preliminary
             _BOARD["status"] = "preliminary"
+    generated_at = datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    futures = _call_with_timeout(lambda: _futures_or_note(notes), 8, None)
+    session_view = _call_with_timeout(lambda: build_session_view(quotes, notes), 8, None)
+    position = _call_with_timeout(lambda: _position_or_note(notes, _live_index()), 8, None)
+    if position:
+        _remember_position(quote_date, position, generated_at)
+    else:
+        previous_position = _kept_position(quote_date)
+        if previous_position:
+            position = _keep_position(previous_position, previous_position.get("as_of") or generated_at)
+            notes.append(f"持股水位沿用 {position.get('as_of')} 的結果，這次指數沒讀到。")
+    if futures is None:
+        with _BOARD_LOCK:
+            previous_board = _BOARD.get("payload") or {}
+        if previous_board.get("quote_date") == quote_date and previous_board.get("futures"):
+            futures = previous_board.get("futures")
+    if session_view is None:
+        with _BOARD_LOCK:
+            previous_board = _BOARD.get("payload") or {}
+        if previous_board.get("quote_date") == quote_date and previous_board.get("session_view"):
+            session_view = previous_board.get("session_view")
+    _LAST_BUILD.clear()
+    _LAST_BUILD.update({
+        "quote_date": quote_date,
+        "quote_time": quote_time,
+        "quotes": {code: dict(quote) for code, quote in quotes.items()},
+        "companies": companies,
+        "baseline": baseline,
+        "base_date": base_date,
+        "history": history,
+        "theme_book": theme_book,
+        "streaks": streaks,
+        "progress": progress,
+        "live": live,
+        "coverage": dict(coverage),
+        "notes": [note for note in notes if not _institution_note(note)],
+        "rankings_valid": rankings_valid,
+        "rankings_provisional": rankings_provisional,
+        "has_baseline": has_baseline,
+    })
     return complete_board({
         "market": "tw",
-        "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "generated_at": generated_at,
         "quote_date": quote_date,
         "quote_time": quote_time,
         "live": live,
@@ -784,16 +941,189 @@ def build_tw_sectors() -> dict:
         "status": "ready",
         "data_source": coverage.get("source") or ("official_close" if quote_time == "收盤" else "mis"),
         "temperature": temperature,
-        "futures": _call_with_timeout(lambda: _futures_or_note(notes), 8, None),
-        "session_view": _call_with_timeout(lambda: build_session_view(quotes, notes), 8, None),
-        "position": _call_with_timeout(lambda: _position_or_note(notes, _live_index()), 8, None),
-        "notes": notes,
+        "futures": futures,
+        "session_view": session_view,
+        "position": position,
+        "notes": unique_notes(notes),
         "sectors": sectors,
         "themes": themes,
         "theme_as_of": theme_as_of,
         "history_days": len(windows),
         "history_dates": [window["date"] for window in windows],
     })
+
+
+def _windows_from_history(history: list[dict], stocks_by_code: dict[str, dict]) -> list[dict]:
+    windows = []
+    for session in history:
+        values = session.get("values") or {}
+        closes = session.get("closes") or {}
+        today_cmp = sum(stock["value"] for code, stock in stocks_by_code.items() if values.get(code))
+        prev_cmp = sum(values[code] for code in stocks_by_code if values.get(code))
+        windows.append({
+            "date": session["date"],
+            "values": values,
+            "closes": closes,
+            "today": today_cmp,
+            "prev": prev_cmp,
+        })
+    return windows
+
+
+def _theme_groups(theme_book: dict, stocks_by_code: dict[str, dict]) -> tuple[dict[str, list[dict]], str]:
+    theme_groups: dict[str, list[dict]] = {}
+    theme_as_of = ""
+    try:
+        theme_as_of = theme_book.get("as_of") or ""
+        for theme in theme_book.get("themes") or []:
+            members = []
+            for code, role in (theme.get("members") or {}).items():
+                stock = stocks_by_code.get(code)
+                if not stock:
+                    continue
+                members.append(dict(stock, role=role) if role else dict(stock))
+            if len(members) >= 2:
+                theme_groups[theme["name"]] = members
+    except NETWORK_ERRORS:
+        theme_groups = {}
+    return theme_groups, theme_as_of
+
+
+def apply_same_day_institutions(payload: dict | None) -> dict | None:
+    """Rebuild institution fields from the full same-day stock set."""
+    if not payload or payload.get("live") or not payload.get("quote_date") or not payload.get("sectors"):
+        return payload
+    day = payload.get("quote_date") or ""
+    if _LAST_BUILD.get("quote_date") != day:
+        return payload
+    status = institution_status(day)
+    same_state = (
+        bool(payload.get("has_institutions")) == bool(status.get("complete"))
+        and bool(payload.get("institutions_listed")) == bool(status.get("listed_ok"))
+        and bool(payload.get("institutions_otc")) == bool(status.get("otc_ok"))
+    )
+    if same_state:
+        return payload
+    quotes = kept_close_quotes(day) or dict(_LAST_BUILD.get("quotes") or {})
+    if len(_LAST_BUILD.get("quotes") or {}) > len(quotes):
+        quotes = dict(_LAST_BUILD.get("quotes") or {})
+    companies = _LAST_BUILD.get("companies") or {}
+    baseline = _LAST_BUILD.get("baseline") or {}
+    streaks = _LAST_BUILD.get("streaks") or {}
+    history = _LAST_BUILD.get("history") or []
+    theme_book = _LAST_BUILD.get("theme_book") or {}
+    progress = float(_LAST_BUILD.get("progress") or 1.0)
+    live = bool(_LAST_BUILD.get("live"))
+    institutions = kept_institutions(day)
+    stocks_by_code, groups = _stocks_from_quotes(
+        quotes, companies, baseline, institutions, streaks, status, progress, live
+    )
+    if not stocks_by_code:
+        return payload
+    total_value = sum(stock["value"] for stock in stocks_by_code.values())
+    comparable_today = sum(s["value"] for s in stocks_by_code.values() if s["prev_value"])
+    comparable_prev = sum(s["prev_value"] for s in stocks_by_code.values() if s["prev_value"])
+    has_baseline = comparable_today > 0 and comparable_prev > 0
+    windows = _windows_from_history(history, stocks_by_code)
+    theme_groups, theme_as_of = _theme_groups(theme_book, stocks_by_code)
+    themes = build_groups(theme_groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
+    sectors = build_groups(groups, total_value, comparable_today, comparable_prev, has_baseline, progress, windows)
+    all_stocks = list(stocks_by_code.values())
+    up_count = sum(1 for s in all_stocks if s["change_pct"] > 0)
+    down_count = sum(1 for s in all_stocks if s["change_pct"] < 0)
+    avg_pressure = (sum(s["value"] * s["pressure"] for s in all_stocks) / total_value) if total_value else 0.0
+    inflow_n = sum(1 for s in sectors if s["signal"] == "inflow")
+    outflow_n = sum(1 for s in sectors if s["signal"] == "outflow")
+    notes = [
+        note
+        for note in (payload.get("notes") or [])
+        if not _institution_note(note) and not str(note).startswith(KEPT_BOARD_NOTE_PREFIX)
+    ]
+    if not live and not status.get("complete"):
+        missing = []
+        if not status.get("listed_ok"):
+            missing.append("上市")
+        if not status.get("otc_ok"):
+            missing.append("上櫃")
+        if missing:
+            notes.append("法人資料不完整，缺" + "、".join(missing) + "。缺的市場不當成零，族群法人合計先不顯示。")
+    rebuilt = dict(payload)
+    rebuilt.update({
+        "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+        "has_institutions": bool(status.get("complete")) if not live else False,
+        "institutions_listed": bool(status.get("listed_ok")),
+        "institutions_otc": bool(status.get("otc_ok")),
+        "institutions_listed_date": status.get("listed_date") or None,
+        "institutions_otc_date": status.get("otc_date") or None,
+        "has_baseline": has_baseline,
+        "total_value": total_value,
+        "up": up_count,
+        "down": down_count,
+        "temperature": market_temperature(up_count, down_count, avg_pressure, inflow_n, outflow_n),
+        "notes": unique_notes(notes),
+        "sectors": sectors,
+        "themes": themes,
+        "theme_as_of": theme_as_of or payload.get("theme_as_of"),
+        "history_days": len(windows),
+        "history_dates": [window["date"] for window in windows],
+        "missing_large": missing_large_names(quotes, baseline, companies),
+    })
+    coverage = dict(rebuilt.get("coverage") or {})
+    if quotes and companies:
+        fresh = coverage_report(companies, quotes, coverage.get("failed_batches") or 0, coverage.get("batch_count") or 0)
+        for key in ("source", "listed_date", "otc_date", "otc_source", "date_mismatch", "filled_from_earlier", "retried"):
+            if coverage.get(key) not in (None, ""):
+                fresh[key] = coverage.get(key)
+        rebuilt["coverage"] = fresh
+        rebuilt["rankings_valid"] = bool(fresh.get("trustworthy"))
+        rebuilt["rankings_provisional"] = bool(fresh.get("provisional"))
+    if rebuilt.get("position") is None:
+        kept_position = _kept_position(day)
+        if kept_position:
+            rebuilt["position"] = _keep_position(kept_position, kept_position.get("as_of") or rebuilt.get("generated_at") or "")
+    return complete_board(rebuilt)
+
+
+def _keep_same_day_sections(current: dict | None, chosen: dict | None) -> dict | None:
+    if not chosen:
+        return chosen
+    kept = dict(chosen)
+    if current and current.get("quote_date") and current.get("quote_date") == kept.get("quote_date"):
+        if kept.get("position") is None and current.get("position"):
+            kept["position"] = _keep_position(current["position"], current["position"].get("as_of") or current.get("generated_at") or "")
+            notes = list(kept.get("notes") or [])
+            notes.append(f"持股水位沿用 {kept['position'].get('as_of')} 的結果，這次指數沒讀到。")
+            kept["notes"] = notes
+        if kept.get("futures") is None and current.get("futures"):
+            kept["futures"] = current.get("futures")
+        if kept.get("session_view") is None and current.get("session_view"):
+            kept["session_view"] = current.get("session_view")
+    kept["notes"] = unique_notes(kept.get("notes") or [])
+    return kept
+
+
+def _publish_board(payload: dict) -> dict:
+    chosen = complete_board(payload)
+    CACHE._items["tw:sectors"] = (__import__("time").time(), chosen)
+    _write_sector_snapshot(chosen)
+    with _BOARD_LOCK:
+        _BOARD["payload"] = chosen
+        _BOARD["status"] = "ready"
+        _BOARD["error"] = ""
+        _BOARD["updated_at"] = chosen.get("generated_at")
+    return chosen
+
+
+def _on_institutions_ready(day_iso: str) -> None:
+    with _BOARD_LOCK:
+        current = _BOARD.get("payload")
+    if not current or current.get("quote_date") != day_iso or current.get("live"):
+        return
+    rebuilt = apply_same_day_institutions(current)
+    if not rebuilt:
+        return
+    rebuilt = _keep_same_day_sections(current, rebuilt)
+    _publish_board(rebuilt)
 
 
 def _read_sector_snapshot() -> dict | None:
@@ -890,12 +1220,16 @@ def choose_snapshot(current: dict | None, incoming: dict | None) -> dict | None:
         return incoming
     if _coverage_received(incoming) < _coverage_received(current):
         kept = dict(current)
-        notes = list(kept.get("notes") or [])
+        notes = [
+            note
+            for note in (kept.get("notes") or [])
+            if not str(note).startswith(KEPT_BOARD_NOTE_PREFIX)
+        ]
         notes.append(
             f"這次更新讀到的檔數比較少（{ _coverage_received(incoming) } / { _coverage_received(current) }），"
             f"仍顯示 {kept.get('generated_at')} 的資料，沒有改成比較不完整的結果。"
         )
-        kept["notes"] = notes
+        kept["notes"] = unique_notes(notes)
         kept["refresh_kept"] = True
         return kept
     if (
@@ -978,14 +1312,13 @@ def _refresh_sectors_background() -> None:
         with _BOARD_LOCK:
             current = _BOARD.get("payload")
         chosen = complete_board(choose_snapshot(current if current and current.get("sectors") else None, payload) or payload)
-        CACHE._items["tw:sectors"] = (__import__("time").time(), chosen)
-        _write_sector_snapshot(chosen)
-        with _BOARD_LOCK:
-            _BOARD["payload"] = chosen
-            _BOARD["status"] = "ready"
-            _BOARD["error"] = ""
-            _BOARD["updated_at"] = chosen.get("generated_at")
+        chosen = apply_same_day_institutions(chosen) or chosen
+        chosen = _keep_same_day_sections(current, chosen) or chosen
+        chosen["notes"] = unique_notes(chosen.get("notes") or [])
+        _publish_board(chosen)
         _schedule_missing_market_retry(chosen)
+        if not chosen.get("live") and not chosen.get("has_institutions"):
+            retry_missing_institutions(chosen.get("quote_date") or "")
     except Exception as exc:
         print(f"[tw] background refresh failed: {exc}")
         with _BOARD_LOCK:
@@ -1085,7 +1418,7 @@ def get_tw_sectors() -> dict:
         kept["status"] = "ready"
         notes = list(kept.get("notes") or [])
         notes.insert(0, f"仍顯示 {kept.get('generated_at')} 的資料，背景正在更新。這不是比較新的行情。")
-        kept["notes"] = notes
+        kept["notes"] = unique_notes(notes)
         return complete_board(kept)
     if status == "error" and error and not current:
         return loading_payload(error)
@@ -1097,3 +1430,6 @@ def get_tw_sectors() -> dict:
     if status == "error" and error:
         return loading_payload(error)
     return complete_board(loading_payload())
+
+
+set_institution_hook(_on_institutions_ready)
