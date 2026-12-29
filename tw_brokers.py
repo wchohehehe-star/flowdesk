@@ -15,6 +15,30 @@ from common import CACHE, NETWORK_ERRORS, TW_TZ, USER_AGENT, fetch_json, parse_n
 
 FUBON_BASE = "https://fubon-ebrokerdj.fbs.com.tw/z/zc/zco"
 CODE_RE = re.compile(r"^[0-9A-Za-z]{4,6}$")
+SAMPLE_MIN = 20
+
+
+def sample_wins(pct, sample_n) -> int:
+    n = int(sample_n or 0)
+    if pct is None or n <= 0:
+        return 0
+    return int(round(float(pct) * n / 100.0))
+
+
+def sample_label(pct, sample_n) -> str:
+    n = int(sample_n or 0)
+    if n <= 0:
+        return "沒有樣本"
+    wins = sample_wins(pct, n)
+    pct_text = "—" if pct is None else f"{pct}%"
+    return f"{pct_text}（{n} 次中 {wins} 次）"
+
+
+def pair_sample_status(sample_n) -> str:
+    n = int(sample_n or 0)
+    if n < SAMPLE_MIN:
+        return "觀察中（樣本太少）"
+    return "樣本已滿 20 次，仍待樣本外驗證"
 BROKER_LINK_RE = re.compile(r"zco0\.djhtm\?a=[^&'\"]+&b=([^&'\"]+)&BHID=([^&'\"]+)[^>]*>([^<]+)<")
 HIST_ROW_RE = re.compile(
     r"<TD[^>]*>(\d{4}/\d{2}/\d{2})</TD>\s*"
@@ -772,8 +796,14 @@ def _check_one_pair(pair: dict, start_str: str, end_str: str, bars_cache: dict, 
     elif signal_rank >= 2 and not still_early:
         signal = "股價已先漲"
         signal_rank = 1
+    sample_n = pair.get("big_n3") or 0
     return {
         **pair,
+        "sample_n": int(sample_n),
+        "sample_wins": sample_wins(pair.get("big_exwin3"), sample_n),
+        "sample_text": sample_label(pair.get("big_exwin3"), sample_n),
+        "sample_too_small": int(sample_n) < SAMPLE_MIN,
+        "pair_status": pair_sample_status(sample_n),
         "last_date": recent_1d_date,
         "recent_1d": recent_1d,
         "recent_3d": recent_3d,
@@ -827,12 +857,15 @@ def build_special_monitor() -> dict:
         reverse=True,
     )
     active_count = sum(1 for x in checked if x.get("followable"))
+    small_sample_count = sum(1 for x in checked if x.get("sample_too_small"))
     return {
         "generated_at": datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "list_updated_at": data.get("generated_at", ""),
         "scanned_stocks": data.get("scanned_stocks", 0),
         "total_pairs": len(pairs),
         "active_count": active_count,
+        "small_sample_count": small_sample_count,
+        "sample_min": SAMPLE_MIN,
         "pairs": checked,
     }
 

@@ -82,11 +82,26 @@ def is_caution(row: dict) -> bool:
     )
 
 
+def risk_flags(row: dict) -> list[str]:
+    flags = []
+    change = row.get("change_pct")
+    if change is not None and change >= 7:
+        flags.append("漲幅已高，接近這份名單的上限")
+    if change is not None and change < 0:
+        flags.append("今天收盤是下跌")
+    if row.get("inst_shares") is None:
+        flags.append("法人資料尚未公布，隔日開盤價格可能已經變動")
+    if row.get("margin_share") is not None and row["margin_share"] >= 20:
+        flags.append("融資增加占成交比重偏高")
+    return flags
+
+
 def public_row(row: dict, aligned: bool, streak: dict | None = None) -> dict:
     st = streak or {}
     reasons = reasons_for(row, aligned and row["inst_shares"] is not None)
     if st.get("inst_streak", 0) >= 2:
         reasons.insert(0, f"三大法人連買 {st['inst_streak']} 天")
+    flags = risk_flags(row)
     return {
         "code": row["code"],
         "name": row["name"],
@@ -103,6 +118,7 @@ def public_row(row: dict, aligned: bool, streak: dict | None = None) -> dict:
         "foreign_streak": st.get("foreign_streak", 0),
         "trust_streak": st.get("trust_streak", 0),
         "reasons": reasons,
+        "risks": flags,
     }
 
 
@@ -163,7 +179,7 @@ def build_report() -> dict:
         suitable = [public_row(row, True, streaks.get(row["code"])) for row in rows if is_suitable(row)]
         suitable.sort(key=lambda row: row["inst_value"] or 0, reverse=True)
         mode = "aligned"
-        headline = "收盤後：法人買超，而且股價還在漲、成交金額夠大的觀察名單。"
+        headline = "收盤後候選名單：法人買超，而且股價還在漲、成交金額夠大。排序依法人買超金額估計，不是預期報酬。"
     else:
         suitable = [public_row(row, False, streaks.get(row["code"])) for row in rows if is_intraday_candidate(row)]
         suitable.sort(key=lambda row: row["trade_value"], reverse=True)
@@ -199,7 +215,7 @@ def build_report() -> dict:
             "成交金額至少 1 億元",
             "三大法人合計買超，且外資或投信至少一方買超",
             "股價上漲，漲幅低於 9.5%",
-            "依法人買賣超股數乘上收盤價排序",
+            "依法人買賣超股數乘上收盤價排序，不是依預期報酬",
         ],
         "market": {
             "listed_value": round(sum(row["trade_value"] for row in listed)),

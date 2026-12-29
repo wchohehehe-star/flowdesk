@@ -11,6 +11,25 @@ function daysOld(stamp) {
   return Math.floor((Date.now() - then) / 86400000);
 }
 
+function sampleWinText(pct, sampleN) {
+  const n = Number(sampleN || 0);
+  if (!n) return "沒有樣本";
+  const wins = pct == null ? 0 : Math.round(Number(pct) * n / 100);
+  const pctText = pct == null ? "—" : `${pct}%`;
+  return `${pctText}（${n} 次中 ${wins} 次）`;
+}
+
+function pairStatusText(row) {
+  const n = Number(row.sample_n ?? row.big_n3 ?? 0);
+  if (n < 20) return "觀察中（樣本太少）";
+  return row.pair_status || "樣本已滿 20 次，仍待樣本外驗證";
+}
+
+function riskText(row) {
+  const risks = row.risks || [];
+  return risks.length ? risks.join("；") : "目前資料沒有額外風險旗標";
+}
+
 function datedLabel(stamp, prefix) {
   if (!stamp) return `${prefix}日期未標示`;
   const day = String(stamp).slice(0, 10);
@@ -831,12 +850,12 @@ function renderTwDetail(sector, data) {
     box.append(spark);
   }
 
-  box.append(el("h3", "", "族群內候選"));
+  box.append(el("h3", "", "候選名單"));
   box.append(
     el(
       "p",
       "explain",
-      "條件：漲 0.5% 到 8.5%（不追漲停）、成交至少 5 千萬、價位在今日區間上半部、量能不低於昨天同時段，收盤後法人不能賣超。"
+      `候選名單依量能乘上成交金額排序，不是依預期報酬。資料日 ${data.quote_date} ${data.quote_time || ""}。條件：漲 0.5% 到 8.5%（不追漲停）、成交至少 5 千萬、價位在今日區間上半部、量能不低於昨天同時段，收盤後法人不能賣超。法人資料收盤後才公布，隔日開盤可能已經變動。`
     )
   );
   if (!sector.picks.length) {
@@ -847,7 +866,12 @@ function renderTwDetail(sector, data) {
       const card = el("div", "card");
       const top = el("div", "card-top");
       top.append(nameCell(stock.name, `${stock.code} · ${stock.market}`, stock.code), el("strong", tone(stock.change_pct), signed(stock.change_pct, 2, "%")));
-      card.append(top, el("div", "muted", `${stock.price.toLocaleString("zh-Hant")} 元 · 成交 ${money(stock.value)}`), reasonList(stock.reasons));
+      card.append(
+        top,
+        el("div", "muted", `${stock.price.toLocaleString("zh-Hant")} 元 · 成交 ${money(stock.value)}`),
+        reasonList(stock.reasons),
+        el("p", "muted", `風險：${riskText(stock)}`)
+      );
       cards.append(card);
     }
     box.append(cards);
@@ -996,8 +1020,8 @@ function renderUsDetail(sector, w) {
   }
 
   const picks = sector.stocks.filter((stock) => usPick(stock, days)).slice(0, 5);
-  box.append(el("h3", "", "族群內候選"));
-  box.append(el("p", "explain", `條件：近 ${days} 日資金流強度至少 +0.05、這段期間上漲、20 日比 SPY 強、今天量不低於平常的 0.9 倍。`));
+  box.append(el("h3", "", "候選名單"));
+  box.append(el("p", "explain", `候選名單依資金流強度排序，不是依預期報酬。條件：近 ${days} 日資金流強度至少 +0.05、這段期間上漲、20 日比 SPY 強、今天量不低於平常的 0.9 倍。這不是買進訊號。`));
   if (!picks.length) {
     box.append(el("p", "muted", "這個族群目前沒有同時符合條件的股票。"));
   } else {
@@ -1013,7 +1037,11 @@ function renderUsDetail(sector, w) {
           `近 ${days} 日資金流強度 ${signed(stock[`cmf${days}`], 2)}`,
           `近 ${days} 日漲跌 ${signed(stock[`ret${days}`], 2, "%")}，20 日比大盤 ${signed(stock.rs20, 2)} 點`,
           `今日量是 20 日均量的 ${stock.rvol.toFixed(1)} 倍`,
-        ])
+        ]),
+        el("p", "muted", `風險：${[
+          stock.ret1 < 0 ? "今天收黑" : "",
+          stock.rvol != null && stock.rvol < 1 ? "今天量低於 20 日均量" : "",
+        ].filter(Boolean).join("；") || "目前資料沒有額外風險旗標"}`)
       );
       cards.append(card);
     }
@@ -1047,17 +1075,17 @@ function renderUsDetail(sector, w) {
 function renderScreen() {
   const data = state.data.screen;
   if (!data) return;
-  $("#headline").textContent = `${data.headline} 行情日 ${data.quote_date}。`;
+  $("#headline").textContent = `${data.headline} 行情日 ${data.quote_date}。法人資料收盤後才公布，隔日開盤可能已經變動。`;
   $("#screen-stats").replaceChildren(
     stat("行情日", data.quote_date),
     stat("法人資料", data.inst_date || "尚未公布"),
-    stat("觀察名單", `${data.market.suitable_count} 檔`),
+    stat("候選名單", `${data.market.suitable_count} 檔`),
     stat("上市成交金額", money(data.market.listed_value))
   );
   const marginView = state.screenList === "margin";
   $("#screen-rules").textContent = marginView
     ? `融資資料日 ${data.margin_date || "尚未公布"}。融資增加占當日成交至少 10%，且成交至少 1,000 張。前 20 日平均增加至少 20 張才標倍數。${data.margin_note || ""}`
-    : `篩選：${data.rules.join("；")}。${data.otc_note || ""}`;
+    : `候選名單。排序依據：${data.mode === "aligned" ? "法人買超金額估計，由大到小" : "成交金額，由大到小"}，不是預期報酬。資料日 ${data.quote_date}，法人資料日 ${data.inst_date || "尚未公布"}。法人資料收盤後才公布，隔日開盤可能已經變動。篩選：${data.rules.join("；")}。${data.otc_note || ""}`;
   for (const chip of document.querySelectorAll(".subtabs .chip")) {
     chip.classList.toggle("active", chip.dataset.list === state.screenList);
   }
@@ -1086,7 +1114,8 @@ function renderScreen() {
         { label: "投信", num: true, tone: (r) => r.trust_shares, render: (r) => lots(r.trust_shares) },
         { label: "自營", num: true, tone: (r) => r.dealer_shares, render: (r) => lots(r.dealer_shares) },
         { label: "法人估計", num: true, tone: (r) => r.inst_value, render: (r) => money(r.inst_value) },
-        { label: "條件", render: (r) => reasonList(r.reasons) },
+        { label: "為什麼列出", render: (r) => reasonList(r.reasons) },
+        { label: "風險", render: (r) => riskText(r) },
       ];
   $("#screen-table").replaceChildren(table(columns, data[state.screenList] || []));
 }
@@ -1103,7 +1132,7 @@ async function loadBrokerMonitor() {
     if (state.view === "brokers") renderBrokerMonitor(previous);
     $("#status").textContent = `先顯示上次資料（${previous.generated_at}），新資料讀取中。`;
   } else {
-    $("#headline").textContent = "正在檢查黃金配對名單裡，哪些特殊據點最近開始買入…";
+    $("#headline").textContent = "正在檢查分點配對名單裡，哪些據點最近開始買入…";
     $("#status").textContent = "監控檢查中（只要幾秒）…";
   }
   try {
@@ -1129,26 +1158,23 @@ async function loadBrokerMonitor() {
 
 function renderBrokerMonitor(data) {
   if (!data.pairs || !data.pairs.length) {
-    $("#headline").textContent = "黃金配對名單尚未建立，請先執行 discover_brokers.py 或點「即時掃描熱門中型股」。";
+    $("#headline").textContent = "分點配對名單尚未建立，請先執行 discover_brokers.py 或點「即時掃描熱門中型股」。";
     $("#broker-stats").replaceChildren();
     $("#broker-table").replaceChildren();
     return;
   }
-  const followable = data.pairs.filter((row) => row.followable && row.support != null);
-  const supportLine = followable.length
-    ? `可以跟的支撐：${followable.map((row) => `${row.code} ${row.support} 元（${row.support_kind}）`).join("、")}。跌破這次低點就不要再跟。`
-    : "目前沒有可以跟的配對。";
-  $("#headline").textContent = `黃金配對監控（已累積掃描 ${data.scanned_stocks} 檔中型股，追蹤 ${data.total_pairs} 組配對）：目前有 ${data.active_count} 組可以跟。${datedLabel(data.list_updated_at, "分點名單資料日")}。${supportLine}`;
+  const small = data.pairs.filter((row) => Number(row.sample_n ?? row.big_n3 ?? 0) < 20).length;
+  $("#headline").textContent = `分點配對觀察（已累積掃描 ${data.scanned_stocks} 檔中型股，追蹤 ${data.total_pairs} 組）：其中 ${small} 組樣本少於 20 次，標成觀察中（樣本太少）。勝率是用挑出配對的同一段歷史計算，還沒有樣本外驗證，也不是買進訊號。${datedLabel(data.list_updated_at, "分點名單資料日")}。`;
   $("#broker-stats").replaceChildren(
     stat("累積已掃", `${data.scanned_stocks} 檔`),
-    stat("黃金配對", `${data.total_pairs} 組`),
-    stat("開始買入", `${data.active_count} 組`),
+    stat("配對", `${data.total_pairs} 組`),
+    stat("樣本太少", `${small} 組`),
     stat("名單更新", data.list_updated_at ? datedLabel(data.list_updated_at, "").trim() : "—")
   );
   $("#broker-table").replaceChildren(
     table(
       [
-        { label: "狀態", tone: (r) => (r.followable ? 1 : r.signal_rank === 1 ? 0 : -1), render: (r) => r.signal },
+        { label: "狀態", tone: (r) => (Number(r.sample_n ?? r.big_n3 ?? 0) < 20 ? 0 : r.followable ? 1 : r.signal_rank === 1 ? 0 : -1), render: (r) => `${pairStatusText(r)} · ${r.signal}` },
         { label: "股票", render: (r) => nameCell(r.name, `${r.code} · ${r.sector}`, r.code, { broker: r.broker, b: r.b, bhid: r.bhid, signal_date: r.signal_date || "" }) },
         { label: "特殊分點", render: (r) => r.broker },
         { label: "最新1日", num: true, tone: (r) => r.recent_1d, render: (r) => `${r.recent_1d > 0 ? "+" : ""}${r.recent_1d.toLocaleString("zh-Hant")} 張` },
@@ -1161,7 +1187,7 @@ function renderBrokerMonitor(data) {
         { label: "沉寂間隔", num: true, tone: (r) => (r.quiet_gap || 0) - 15, render: (r) => (r.quiet_gap == null ? "—" : `${r.quiet_gap} 日`) },
         { label: "5年出沒", render: (r) => (r.buy_days_5y == null ? "—" : `${r.buy_days_5y}天 · 均沉${r.avg_gap ?? "—"}日`) },
         { label: "大買門檻", num: true, render: (r) => (r.big_thresh3 == null ? "—" : `≥${r.big_thresh3} 張`) },
-        { label: "歷史3日勝率*", num: true, tone: (r) => (r.big_exwin3 || 50) - 50, render: (r) => `${r.big_exwin3}% (${r.big_n3}次)` },
+        { label: "歷史3日勝率*", num: true, tone: (r) => (r.big_exwin3 || 50) - 50, render: (r) => sampleWinText(r.big_exwin3, r.big_n3) },
         { label: "3日加權超額*", num: true, tone: (r) => r.big_exwavg3 || 0, render: (r) => signed(r.big_exwavg3, 2, "%") },
         { label: "彈後續漲*", num: true, tone: (r) => (r.cont_given3 || 50) - 50, render: (r) => `${r.cont_given3}%` },
         { label: "專屬優勢*", num: true, tone: (r) => r.specificity || 0, render: (r) => (r.specificity == null ? "—" : `+${r.specificity}pp`) },
@@ -1219,12 +1245,12 @@ function renderBrokerScan(data) {
         { label: "股價", num: true, render: (r) => r.price.toLocaleString("zh-Hant") },
         { label: "漲跌", num: true, tone: (r) => r.change_pct, render: (r) => signed(r.change_pct, 2, "%") },
         { label: "近5日買超", num: true, tone: (r) => r.recent_5d, render: (r) => `${r.recent_5d > 0 ? "+" : ""}${r.recent_5d.toLocaleString("zh-Hant")} 張` },
-        { label: "大買3日勝率*", num: true, tone: (r) => (r.big_exwin3 || 50) - 50, render: (r) => (r.big_exwin3 == null ? "—" : `${r.big_exwin3}% (≥${r.big_thresh3}張,${r.big_n3}次)`) },
+        { label: "大買3日勝率*", num: true, tone: (r) => (r.big_exwin3 || 50) - 50, render: (r) => (r.big_exwin3 == null ? "—" : `${sampleWinText(r.big_exwin3, r.big_n3)}，門檻 ≥${r.big_thresh3} 張`) },
         { label: "大買3日加權*", num: true, tone: (r) => r.big_exwavg3 || 0, render: (r) => signed(r.big_exwavg3, 2, "%") },
         { label: "3日急拉率*", num: true, tone: (r) => (r.fast3 || 0) - 20, render: (r) => (r.fast3 == null ? "—" : `${r.fast3}%`) },
         { label: "彈後續漲*", num: true, tone: (r) => (r.cont_given3 || 50) - 50, render: (r) => (r.cont_given3 == null ? "—" : `${r.cont_given3}% (${r.cont_n}次)`) },
         { label: "專屬優勢*", num: true, tone: (r) => r.specificity || 0, render: (r) => (r.specificity == null ? "—" : `${r.specificity > 0 ? "+" : ""}${r.specificity}pp`) },
-        { label: "弱勢大買3日*", num: true, tone: (r) => (r.weak_big_exwin3 || 50) - 50, render: (r) => (r.weak_big_exwin3 == null ? "—" : `${r.weak_big_exwin3}% (${r.weak_big_n3}次)`) },
+        { label: "弱勢大買3日*", num: true, tone: (r) => (r.weak_big_exwin3 || 50) - 50, render: (r) => (r.weak_big_exwin3 == null ? "—" : sampleWinText(r.weak_big_exwin3, r.weak_big_n3)) },
       ],
       data.picks
     )
@@ -1275,9 +1301,9 @@ function renderBrokerSingle(data) {
         { label: "主力分點", render: (r) => r.name },
         { label: "近5日淨買", num: true, tone: (r) => r.recent_5d, render: (r) => `${r.recent_5d > 0 ? "+" : ""}${r.recent_5d.toLocaleString("zh-Hant")} 張` },
         { label: "近20日淨買", num: true, tone: (r) => r.recent_20d, render: (r) => `${r.recent_20d > 0 ? "+" : ""}${r.recent_20d.toLocaleString("zh-Hant")} 張` },
-        { label: "大買3日勝率*", num: true, tone: (r) => (r.big_exwin3 || 50) - 50, render: (r) => (r.big_exwin3 == null ? "—" : `${r.big_exwin3}% (≥${r.big_thresh3}張,${r.big_n3})`) },
+        { label: "大買3日勝率*", num: true, tone: (r) => (r.big_exwin3 || 50) - 50, render: (r) => (r.big_exwin3 == null ? "—" : `${sampleWinText(r.big_exwin3, r.big_n3)}，門檻 ≥${r.big_thresh3} 張`) },
         { label: "大買3日加權*", num: true, tone: (r) => r.big_exwavg3 || 0, render: (r) => signed(r.big_exwavg3, 2, "%") },
-        { label: "弱勢大買3日*", num: true, tone: (r) => (r.weak_big_exwin3 || 50) - 50, render: (r) => (r.weak_big_exwin3 == null ? "—" : `${r.weak_big_exwin3}% (${r.weak_big_n3})`) },
+        { label: "弱勢大買3日*", num: true, tone: (r) => (r.weak_big_exwin3 || 50) - 50, render: (r) => (r.weak_big_exwin3 == null ? "—" : sampleWinText(r.weak_big_exwin3, r.weak_big_n3)) },
         { label: "彈後續漲*", num: true, tone: (r) => (r.cont_given3 || 50) - 50, render: (r) => (r.cont_given3 == null ? "—" : `${r.cont_given3}% (${r.cont_n})`) },
         { label: "全部超額勝率20", num: true, tone: (r) => (r.buy_exwin20 || 50) - 50, render: (r) => (r.buy_exwin20 == null ? "—" : `${r.buy_exwin20}% (${r.buy_n20})`) },
         { label: "逐年超額勝率*", render: (r) => (r.yearly20 || []).filter((y) => y.win != null).map((y) => `${String(y.year).slice(2)}年 ${y.win}%`).join(" · ") || "—" },
@@ -1370,7 +1396,9 @@ async function load(view, quiet = false) {
       ? `先顯示上次資料（${state.data[view].generated_at}），新資料讀取中。`
       : state.data[view]
         ? "更新中。"
-        : "第一次讀取全市場資料，大約要 15 到 40 秒。";
+        : view === "screen"
+          ? "台股法人名單讀取中。這頁要等收盤行情、法人和融資資料，完成後才會換上。"
+          : "第一次讀取全市場資料，大約要 15 到 40 秒。";
   }
   try {
     const response = await fetch(ENDPOINTS[view], { cache: "no-store" });

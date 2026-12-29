@@ -334,7 +334,8 @@ td.empty { color: var(--muted); }
   .flow-name { grid-column: 1 / -1; }
   .windows input[type="range"] { width: min(220px, 62vw); }
   .watch-add { flex-direction: column; }
-  .watch-add input, .watch-add button { width: 100%; }
+  .watch-add input, .watch-add button { width: 100%; min-height: 40px; height: auto; }
+  .watch-add input { border-radius: 12px; }
   table { min-width: 560px; }
   th, td { padding: 8px 7px; font-size: 13px; }
   th:first-child, td:first-child {

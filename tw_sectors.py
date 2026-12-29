@@ -283,6 +283,15 @@ def summarize_group(
     }
     picks = [s for s in stocks if is_pick(s)]
     picks.sort(key=lambda s: ((s["rvol"] or 1.0) * s["value"]), reverse=True)
+    for stock in picks:
+        risks = []
+        if stock["change_pct"] >= 7:
+            risks.append("漲幅已高，接近候選上限 8.5%")
+        if stock.get("inst_value") is None:
+            risks.append("法人資料收盤後才公布，隔日開盤可能已經變動")
+        elif stock["inst_value"] < 0:
+            risks.append("三大法人目前是賣超")
+        stock["risks"] = risks
     deltas, returns, path = window_metrics(stocks, windows or [])
     sector = {
         "name": name,
